@@ -97,11 +97,12 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     episodes: dict[str, list[dict]] = {name: [] for name, *_ in plan}
     if args.resume:
+        planned = {f"{name}/{task.task_id}" for name, _, task in jobs}
         for name in episodes:
             path = args.out / f"{name}.jsonl"
             if path.exists():
                 rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-                episodes[name] = [row for row in rows if "ground_truth" in row]
+                episodes[name] = [row for row in rows if "ground_truth" in row and row["episode_id"] in planned]
         finished = {episode["episode_id"] for rows in episodes.values() for episode in rows}
         jobs = [(name, variant, task) for name, variant, task in jobs if f"{name}/{task.task_id}" not in finished]
         logger.info("resuming: %d episodes kept, %d to play", len(finished), len(jobs))
