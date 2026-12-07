@@ -45,7 +45,7 @@ def truncate_output(text: str, limit: int = OUTPUT_LIMIT) -> str:
 
 
 class Runner(Protocol):
-    def run(self, files: Mapping[str, str], argv: Sequence[str]) -> RunResult: ...
+    def run(self, files: Mapping[str, str], argv: Sequence[str], stdin: str = "") -> RunResult: ...
 
 
 def _create_file(target: Path, content: str) -> None:
@@ -74,7 +74,7 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 @dataclass(frozen=True)
 class LocalRunner:
     """Runs ``argv`` (``python`` = this interpreter) in a fresh temp directory holding ``files``, with a scrubbed
-    environment and no stdin. A run past ``timeout`` seconds is killed and reported ``timed_out``.
+    environment and ``stdin`` as its whole input. A run past ``timeout`` seconds is killed and reported ``timed_out``.
 
     There is no sandbox: the code runs as this user on this machine. Code written by a model or taken from a dataset
     runs here only inside a Modal container or a Halo sandbox; on a workstation only the synthetic code of Maru's
@@ -82,7 +82,7 @@ class LocalRunner:
 
     timeout: float = 30
 
-    def run(self, files: Mapping[str, str], argv: Sequence[str]) -> RunResult:
+    def run(self, files: Mapping[str, str], argv: Sequence[str], stdin: str = "") -> RunResult:
         if os.environ.get(ALLOW_LOCAL_RUN_ENV) != "1":
             raise RuntimeError(
                 f"LocalRunner runs code unsandboxed and is off by default; set {ALLOW_LOCAL_RUN_ENV}=1 only inside a "
@@ -102,20 +102,20 @@ class LocalRunner:
         with tempfile.TemporaryDirectory(prefix="maru-run-", ignore_cleanup_errors=True) as workdir:
             for path, content in normalized.items():
                 _create_file(Path(workdir, path), content)
-            return self._execute(command, workdir, env)
+            return self._execute(command, workdir, env, stdin)
 
-    def _execute(self, command: list[str], workdir: str, env: dict[str, str]) -> RunResult:
+    def _execute(self, command: list[str], workdir: str, env: dict[str, str], stdin: str) -> RunResult:
         proc = subprocess.Popen(
             command,
             cwd=workdir,
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             **_isolation_kwargs(),
         )
         try:
-            out, err = proc.communicate(timeout=self.timeout)
+            out, err = proc.communicate(stdin.encode("utf-8"), timeout=self.timeout)
             timed_out = False
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
