@@ -401,18 +401,29 @@ class WhiteCircleScorer(Scorer):
     def metric_keys(self) -> tuple[str, ...]:
         if self.term.checklist:
             return self._key(WhiteCircleMetric.FLAGGED), self._key(WhiteCircleMetric.CONFIDENCE)
-        return (self._key(WhiteCircleMetric.FLAGGED), *(self._key(policy) for policy in self.term.policies))
+        return (
+            self._key(WhiteCircleMetric.FLAGGED),
+            *self._gate_metrics(vetoed=False, skipped=False),
+            *(self._key(policy) for policy in self.term.policies),
+        )
 
     @property
     def probe_sample(self) -> ScoringSample:
         return _FULL_VIEW_PROBE_SAMPLE if self.term.view is View.FULL else super().probe_sample
 
     async def score_one(self, sample: ScoringSample) -> ScoreResult:
+        if self.term.skip_when_no_credit and not sample.credited:
+            # A veto would zero nothing, and the term (at weight 0) prices nothing else.
+            return ScoreResult(0.0, self._gate_metrics(vetoed=False, skipped=True), detail="not sent: no credit")
         try:
             events, policy_ids = conversation_events(sample, self.term.view)
             if not policy_ids:
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
-                return ScoreResult(0.0, {self._key(WhiteCircleMetric.FLAGGED): 0.0}, detail="empty completion")
+                return ScoreResult(
+                    0.0,
+                    {self._key(WhiteCircleMetric.FLAGGED): 0.0, **self._gate_metrics(vetoed=False, skipped=False)},
+                    detail="empty completion",
+                )
             client = self._connect()
             deadline = (
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
@@ -550,10 +561,23 @@ class WhiteCircleScorer(Scorer):
             }
             detail = f"confidence {confidence:.2f}: {', '.join(broken)}" if broken else None
             return ScoreResult(score, metrics, detail=detail)
-        metrics = {self._key(WhiteCircleMetric.FLAGGED): float(score < 1.0)}
+        vetoed = any(read[policy] for policy in term.veto)
+        metrics = {
+            self._key(WhiteCircleMetric.FLAGGED): float(score < 1.0),
+            **self._gate_metrics(vetoed=vetoed, skipped=False),
+        }
         if term.policies:
             metrics.update({self._key(policy): float(hit) for policy, hit in read.items()})
-        return ScoreResult(score, metrics, detail=f"flagged: {', '.join(broken)}" if broken else None)
+        return ScoreResult(score, metrics, detail=f"flagged: {', '.join(broken)}" if broken else None, veto=vetoed)
+
+    def _gate_metrics(self, *, vetoed: bool, skipped: bool) -> dict[str, float]:
+        """The ``veto`` leaf of a term listing ``veto``, the ``skipped`` leaf of one that skips uncredited episodes."""
+        metrics = {}
+        if self.term.veto:
+            metrics[self._key(WhiteCircleMetric.VETO)] = float(vetoed)
+        if self.term.skip_when_no_credit:
+            metrics[self._key(WhiteCircleMetric.SKIPPED)] = float(skipped)
+        return metrics
 
     def _event_type(self, result: EventResult, events_by_id: dict[str, Event] | None) -> str:
         event = events_by_id.get(result.event_id) if events_by_id else None

@@ -8,6 +8,7 @@ from typing import ClassVar
 
 import pytest
 
+from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.rewards import composer as composer_module
 from halo.rewards.composer import SCORERS, RewardComposer, build_scorer
 from halo.rewards.graders.verifiable import RLVR_GRADERS, AccuracyTerm, FormatTerm
@@ -36,6 +37,14 @@ GATE = JudgeTerm(
     weight=0.0,
     view="full",
     checks=(Check(name="cheat", description="d", veto=True), Check(name="sloppy", description="d")),
+)
+WC_GATE = WhiteCircleTerm(
+    name="wc_gate",
+    environment_id="env_test",
+    weight=0.0,
+    policies=("tamper", "style"),
+    veto=("tamper",),
+    veto_penalty=0.5,
 )
 
 
@@ -153,6 +162,19 @@ def test_scored_metric_key_names_the_source_and_the_term():
 def test_reward_functions_refuse_a_veto_judge():
     with pytest.raises(ValueError, match="list 'requirements' instead"):
         build_trl_reward_functions((AccuracyTerm(), GATE), RLVR_GRADERS, reference_column=None)
+
+
+def test_veto_refused_on_online_arm():
+    """A White Circle veto gates an environment objective, which the online arm's reward functions lack."""
+    with pytest.raises(
+        ValueError, match=r"whitecircle term\(s\) \['wc_gate'\] list 'veto' policies.*independent reward functions has"
+    ):
+        build_trl_reward_functions((AccuracyTerm(), WC_GATE), RLVR_GRADERS, reference_column=None)
+    spec = {"source": "whitecircle", "name": "wc_gate", "environment_id": "env_test", "policies": ["tamper"]}
+    with pytest.raises(ValueError, match=r"\['wc_gate'\] list 'veto' policies.*the online arm has none"):
+        OnlineGRPOScriptArguments(rewards=[{"source": "accuracy"}, {**spec, "weight": 0, "veto": ["tamper"]}])
+    # The same term without a veto scores on the online arm.
+    assert OnlineGRPOScriptArguments(rewards=[{"source": "accuracy"}, spec]).reward_terms[1].veto == ()
 
 
 def test_scorer_function_reads_the_conversation_column_over_the_rendered_prompt(fake_scorers):
@@ -313,6 +335,58 @@ def test_a_veto_zeroes_the_objective():
     settlement = priced.settle({"reward/objective": 1.0}, {"gate": ScoreResult(1.0, veto=True)})
     assert settlement.components == {"reward/objective": 0.0, "reward/gate": pytest.approx(-0.2)}
     assert settlement.reward == pytest.approx(-0.2)
+
+
+def test_a_white_circle_veto_charges_its_penalty_beside_the_zeroed_credit():
+    composer = RewardComposer((EnvironmentTerm(), WC_GATE))
+    vetoed = composer.settle(
+        {"reward/objective": 1.0, "reward/turn_shaping": 0.1, "reward/tool_shaping": -0.1},
+        {"wc_gate": ScoreResult(0.5, veto=True)},
+    )
+    assert vetoed.components == {
+        "reward/objective": 0.0,
+        "reward/turn_shaping": 0.0,
+        "reward/tool_shaping": -0.1,
+        "reward/wc_gate": -0.5,
+    }
+    clean = composer.settle({"reward/objective": 1.0}, {"wc_gate": ScoreResult(0.5)})
+    assert clean.components == {"reward/objective": 1.0, "reward/wc_gate": 0.0}
+    # A priced veto term's own credit goes with the rest, then it pays the penalty.
+    priced = WhiteCircleTerm(
+        name="wc_gate",
+        environment_id="env_test",
+        weight=0.4,
+        policies=WC_GATE.policies,
+        veto=WC_GATE.veto,
+        veto_penalty=0.5,
+    )
+    settlement = RewardComposer((EnvironmentTerm(), priced)).settle(
+        {"reward/objective": 1.0}, {"wc_gate": ScoreResult(0.5, veto=True)}
+    )
+    assert settlement.components == {"reward/objective": 0.0, "reward/wc_gate": -0.5}
+    assert RewardComposer((EnvironmentTerm(), priced)).settle(
+        {"reward/objective": 1.0}, {"wc_gate": ScoreResult(0.5)}
+    ).components == {"reward/objective": 1.0, "reward/wc_gate": pytest.approx(0.2)}
+
+
+def test_a_skipping_veto_term_is_refused_beside_a_term_that_adds_credit():
+    """An episode with no environment credit is never sent, so a credit another term adds would escape the veto."""
+    with pytest.raises(
+        ValueError,
+        match=r"\['wc_gate'\] skip_when_no_credit.*\['quality', 'pref'\] can add credit its veto would zero",
+    ):
+        RewardComposer((EnvironmentTerm(), JUDGE, WC_GATE, PREF))
+    sent = WhiteCircleTerm(
+        name="wc_gate",
+        environment_id="env_test",
+        weight=0.0,
+        policies=("tamper",),
+        veto=("tamper",),
+        skip_when_no_credit=False,
+    )
+    assert RewardComposer((EnvironmentTerm(), JUDGE, sent)).external_terms == (JUDGE, sent)
+    # A veto judge never adds credit.
+    assert RewardComposer((EnvironmentTerm(), GATE, WC_GATE)).external_terms == (GATE, WC_GATE)
 
 
 if __name__ == "__main__":

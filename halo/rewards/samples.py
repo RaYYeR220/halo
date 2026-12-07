@@ -53,7 +53,8 @@ _SampleMessage = dict[str, Any]
 @dataclass(frozen=True)
 class ScoringSample:
     """One completion to score. ``final_answer`` is ``None`` when the episode delivered none; ``facts`` are what the
-    environment establishes, which a judge check stands exempt under."""
+    environment establishes, which a judge check stands exempt under; ``credited`` is false when no component the
+    environment priced is positive, so a veto would zero nothing."""
 
     prompt: list[_SampleMessage]
     completion: list[_SampleMessage]
@@ -61,6 +62,7 @@ class ScoringSample:
     reference: Any = None
     tools: list[dict[str, Any]] | None = field(default=None, compare=False)
     facts: frozenset[str] = frozenset()
+    credited: bool = True
 
 
 def content_text(content: Any) -> str:

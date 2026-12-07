@@ -9,7 +9,7 @@ from typing import Any
 from halo.rewards.composer import build_scorer
 from halo.rewards.samples import samples_from_completions
 from halo.rewards.scorers.base import Scorer
-from halo.rewards.terms import OnError, RewardTerm, ScoredTerm, reject_veto_judges, scored_metric_key
+from halo.rewards.terms import OnError, RewardTerm, ScoredTerm, reject_veto_terms, scored_metric_key
 
 _Grader = Callable[..., Sequence[float | None]]
 
@@ -77,9 +77,9 @@ def build_trl_reward_functions(
     prompt_column: str | None = None,
     reference_column: str | None,
 ) -> tuple[list[Callable], list[float]]:
-    """A veto judge gates an environment objective, which TRL's independent reward functions cannot express, so it is
+    """A veto term gates an environment objective, which TRL's independent reward functions cannot express, so it is
     refused here."""
-    reject_veto_judges(terms, where="the online arm's independent reward functions")
+    reject_veto_terms(terms, where="the online arm's independent reward functions")
     functions: list[Callable] = []
     weights: list[float] = []
     for term in terms:

@@ -17,8 +17,9 @@ from halo.rewards.terms import (
     OnError,
     RewardTerm,
     ScoredTerm,
+    WhiteCircleTerm,
     component_key,
-    reject_veto_judges,
+    reject_veto_terms,
     scored_metric_key,
     validate_unique_names,
 )
@@ -45,7 +46,7 @@ class Settlement:
 
 
 class RewardComposer:
-    """The terms of one reward; scorers are built on first use so construction stays offline. A veto judge strips the
+    """The terms of one reward; scorers are built on first use so construction stays offline. A veto term strips the
     episode's credits, so a reward with one needs the environment term it gates."""
 
     def __init__(self, terms: Sequence[RewardTerm]):
@@ -65,8 +66,17 @@ class RewardComposer:
         if unscored:
             raise TypeError(f"reward source(s) {sorted(term.source for term in unscored)} have no external scorer")
         if self.environment_term is None:
-            reject_veto_judges(
+            reject_veto_terms(
                 self.external_terms, where="a reward without a {source: environment} term (add one to keep the veto)"
+            )
+        skipping = [
+            term.name for term in self.external_terms if isinstance(term, WhiteCircleTerm) and term.skip_when_no_credit
+        ]
+        crediting = [term.name for term in self.external_terms if term.weight > 0]
+        if skipping and crediting:
+            raise ValueError(
+                f"whitecircle term(s) {skipping} skip_when_no_credit: an episode with no environment credit is never "
+                f"sent, but term(s) {crediting} can add credit its veto would zero; set skip_when_no_credit: false"
             )
         unbound = [
             term.name
@@ -99,7 +109,7 @@ class RewardComposer:
 
     def settle(self, components: Mapping[str, float], verdicts: Mapping[str, ScoreResult]) -> Settlement:
         """Each scored term priced, a verdict-less one priced 0 (voiding the episode unless the term is ``neutral`` on
-        error), every credit zeroed by a veto, the penalties left standing."""
+        error), every credit zeroed by a veto, the penalties (a vetoing term's own among them) left standing."""
         settled = dict(components)
         metrics: dict[str, float] = {}
         details: dict[str, str] = {}
@@ -121,7 +131,7 @@ class RewardComposer:
                 if invalid_reason is None and term.on_error is not OnError.NEUTRAL:
                     invalid_reason = f"reward term {term.name!r} scored nothing: {error}"
                 continue
-            settled[component_key(term.name)] = term.price(result.score)
+            settled[component_key(term.name)] = term.settled_price(result.score, vetoed=result.veto)
             vetoed = vetoed or result.veto
         if vetoed:
             # A vetoed episode earns nothing, not even a bonus the hack collected on the way, and still pays penalties.

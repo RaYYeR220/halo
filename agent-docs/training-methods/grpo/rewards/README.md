@@ -34,7 +34,7 @@ There is no constant-offset knob, failure offset included: a constant cancels in
 | `environment` | the environment's own grade | environments |
 | `judge` | a [generative judge](judge.md): a score over `requirements`, or a veto over `checks` | both; a veto judge environments only |
 | `reward_model` | a [served](reward-model.md) Bradley-Terry or sequence-classification model | both |
-| `whitecircle` | a [White Circle](whitecircle.md) policy check of the completion | both |
+| `whitecircle` | a [White Circle](whitecircle.md) policy check of the completion | both; a veto term environments only |
 | `accuracy`, `format` | the [RLVR graders](../online.md#rewards) | online |
 
 ## Common options
@@ -113,7 +113,7 @@ Three `EnvironmentBase` hooks fill the episode-specific parts:
 
 ### Settlement
 
-External terms are scored after the episode ends. At the terminal step the environment prices its own side and marks the reward pending. The episode dispatcher (Ray actor and eval runner alike) then awaits `settle_async`; a synchronous caller uses `env.settle(ids)`. Settlement prices each term, applies a fired veto and books a missing verdict by its `on_error`.
+External terms are scored after the episode ends. At the terminal step the environment prices its own side and marks the reward pending. The episode dispatcher (Ray actor and eval runner alike) then awaits `settle_async`; a synchronous caller uses `env.settle(ids)`. Settlement prices each term, applies a fired [veto](#veto) and books a missing verdict by its `on_error`.
 
 - Settlement runs on the actor that played the episode, inside its `episode_timeout`. A judge call can make 25 attempts before it books an outage ([Probe and retries](#probe-and-retries)), so an episode whose scoring outlasts the deadline is cancelled as an error row (`episode/error_rate`), which `on_error` never sees. Keep each term's timeout and retries well inside what generation leaves.
 - Reading `rollout_metrics` on an unsettled episode raises.
@@ -125,6 +125,10 @@ Some episodes never reach a scorer:
 - **A generation that failed past its retries.** The training actor returns an error row at reward 0. The eval driver grades what the episode earned, but reports a [generation error](../../async-grpo/evaluation.md#failed-generations) instead unless its own request caused the failure.
 - **A [sandbox fault](../../async-grpo/environments/sandbox.md#sandbox-faults).** The episode logs no `episode/reward_scored`.
 - **An episode that outgrew the served window.** Every external term prices 0 for it without marking it invalid, and it logs no `episode/reward_scored`. Its environment grade stands, an invalid one included; when its row trains is on [Context window](../../async-grpo/episodes.md#context-window).
+
+### Veto
+
+A veto term gates the episode's credit instead of adding to it. Two raise one: a [veto judge](judge.md#veto-judge)'s fired `veto: true` check and a flagged White Circle [`veto` policy](whitecircle.md#veto). A vetoed episode keeps no positive component (`reward/objective`, shaping bonuses, any other term's credit) and still pays its penalties, a White Circle term's `veto_penalty` among them. A veto term needs the `environment` term it gates in the same reward; the online arm and offline scoring refuse one. A White Circle veto term can skip the request for an episode with no credit to zero ([Lazy scoring](whitecircle.md#lazy-scoring)).
 
 ## Failure and cost
 

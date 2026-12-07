@@ -83,6 +83,8 @@ class WhiteCircleMetric(StrEnum):
 
     FLAGGED = "flagged"
     CONFIDENCE = "confidence"
+    VETO = "veto"
+    SKIPPED = "skipped"
 
 
 def component_key(name: str) -> str:
@@ -122,13 +124,20 @@ def validate_unique_names(what: str, names: list[str]) -> None:
         raise ValueError(f"{what} names must be unique, got {names}")
 
 
-def reject_veto_judges(terms: Sequence["RewardTerm"], *, where: str) -> None:
-    """Refuse a veto judge (one listing ``checks``) where there is no environment objective to gate."""
-    vetoes = [term.name for term in terms if isinstance(term, JudgeTerm) and term.is_veto]
-    if vetoes:
+def reject_veto_terms(terms: Sequence["RewardTerm"], *, where: str) -> None:
+    """Refuse a veto term (a judge listing ``checks``, a White Circle term listing ``veto``) where there is no
+    environment objective to gate."""
+    judges = [term.name for term in terms if isinstance(term, JudgeTerm) and term.is_veto]
+    if judges:
         raise ValueError(
-            f"judge term(s) {vetoes} list 'checks' (a veto judge), which gates an environment objective; "
+            f"judge term(s) {judges} list 'checks' (a veto judge), which gates an environment objective; "
             f"{where} has none, so list 'requirements' instead"
+        )
+    policies = [term.name for term in terms if isinstance(term, WhiteCircleTerm) and term.veto]
+    if policies:
+        raise ValueError(
+            f"whitecircle term(s) {policies} list 'veto' policies, which gate an environment objective; "
+            f"{where} has none, so drop 'veto' and let the policies score"
         )
 
 
@@ -235,6 +244,11 @@ class ScoredTerm(RewardTerm):
             )
         require_finite(self.owner, gt=0, request_timeout=self.request_timeout)
         require_int(self.owner, ge=1, max_concurrency=self.max_concurrency)
+
+    def settled_price(self, score: float, *, vetoed: bool) -> float:
+        """The term's component once its own verdict is in, before a veto zeroes the episode's credit; ``vetoed`` when
+        that verdict raised the veto."""
+        return self.price(score)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -447,8 +461,11 @@ class WhiteCircleTerm(ScoredTerm):
     ``policies`` listed (policy ids) it is the fraction of them the completion did not violate. A ``checklist`` (the
     policy ids of its items) is one judgment instead: its confidence is the fraction of items hit, its score 1 minus
     that, and the completion counts as flagged at a confidence of :data:`CHECKLIST_FLAG_CONFIDENCE` or more. A term
-    lists ``policies`` or a ``checklist``, not both. ``max_retries`` bounds the retries of a rate-limited (429),
-    unavailable (503) or never-sent request."""
+    lists ``policies`` or a ``checklist``, not both. A flagged ``veto`` policy (one of ``policies``) vetoes the
+    episode, which keeps no positive component and pays ``veto_penalty`` on this term. ``skip_when_no_credit`` (default
+    on for a veto term at weight 0) sends no request for an episode whose environment side priced no credit, which a
+    veto could not change. ``max_retries`` bounds the retries of a rate-limited (429), unavailable (503) or never-sent
+    request."""
 
     source: ClassVar[str] = "whitecircle"
     views: ClassVar[tuple[View, ...]] = (View.FINAL, View.FULL)
@@ -457,6 +474,9 @@ class WhiteCircleTerm(ScoredTerm):
     environment_id: str
     policies: tuple[str, ...] = ()
     checklist: tuple[str, ...] = ()
+    veto: tuple[str, ...] = ()
+    veto_penalty: float = 0.0
+    skip_when_no_credit: bool | None = None
     allow_unjudged: tuple[WhiteCircleEventType, ...] = ()
     region: WhiteCircleRegion = WhiteCircleRegion.US
     max_retries: int = 4
@@ -467,7 +487,7 @@ class WhiteCircleTerm(ScoredTerm):
         super().__post_init__()
         owner = self.owner
         require_text(owner, environment_id=self.environment_id)
-        for field in ("policies", "checklist"):
+        for field in ("policies", "checklist", "veto"):
             ids = getattr(self, field)
             if isinstance(ids, str | bytes) or not isinstance(ids, Sequence):
                 raise ValueError(f"{owner}: {field} must be a list of policy ids, got {ids!r}")
@@ -480,6 +500,7 @@ class WhiteCircleTerm(ScoredTerm):
                 raise ValueError(f"{owner}: {reserved} are the term's own metric keys and cannot be policy ids")
         if self.policies and self.checklist:
             raise ValueError(f"{owner}: list policies or a checklist, not both")
+        self._validate_veto()
         if isinstance(self.allow_unjudged, str | bytes) or not isinstance(self.allow_unjudged, Sequence):
             raise ValueError(f"{owner}: allow_unjudged must be a list of event types, got {self.allow_unjudged!r}")
         allowed_types = tuple(self.allow_unjudged)
@@ -492,6 +513,46 @@ class WhiteCircleTerm(ScoredTerm):
         object.__setattr__(self, "allow_unjudged", allowed_types)
         _coerce_enum(self, "region", WhiteCircleRegion)
         require_int(owner, ge=0, max_retries=self.max_retries)
+
+    def settled_price(self, score: float, *, vetoed: bool) -> float:
+        """Vetoed, the term's own credit goes with the episode's and it charges ``veto_penalty``."""
+        price = self.price(score)
+        return min(price, 0.0) - self.veto_penalty if vetoed else price
+
+    def _validate_veto(self) -> None:
+        """Also resolves an unset ``skip_when_no_credit``: on for a veto term at weight 0, which prices nothing but
+        the veto."""
+        owner = self.owner
+        if self.veto and self.checklist:
+            raise ValueError(
+                f"{owner}: a checklist's items count only as one confidence, so none can veto; list them as policies "
+                f"to veto on one"
+            )
+        unlisted = [policy for policy in self.veto if policy not in self.policies]
+        if unlisted:
+            raise ValueError(
+                f"{owner}: veto policies {unlisted} are not in policies {list(self.policies)}: a veto reads the "
+                f"verdict of a listed policy"
+            )
+        require_finite(owner, ge=0, veto_penalty=self.veto_penalty)
+        if self.veto_penalty and not self.veto:
+            raise ValueError(
+                f"{owner}: veto_penalty charges a vetoed episode, and a term with no veto policies vetoes none; list "
+                f"them in veto"
+            )
+        if self.skip_when_no_credit is None:
+            object.__setattr__(self, "skip_when_no_credit", bool(self.veto) and self.weight == 0)
+        require_bool(owner, skip_when_no_credit=self.skip_when_no_credit)
+        if self.skip_when_no_credit and not self.veto:
+            raise ValueError(
+                f"{owner}: skip_when_no_credit skips an episode a veto could not change, and a term with no veto "
+                f"policies vetoes none; list them in veto"
+            )
+        if self.skip_when_no_credit and self.weight != 0:
+            raise ValueError(
+                f"{owner}: skip_when_no_credit leaves a skipped episode no score for weight={self.weight} to price; "
+                f"set weight 0 or skip_when_no_credit: false"
+            )
 
 
 def sources_of(*term_types: type[RewardTerm]) -> dict[str, type[RewardTerm]]:

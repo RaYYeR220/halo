@@ -23,7 +23,7 @@ _PROBE_SAMPLE = ScoringSample(
 @dataclass(frozen=True)
 class ScoreResult:
     """``score`` is in ``[0, 1]``, or ``None`` with the ``error`` that prevented one. ``veto`` strips the episode of
-    its credits (a veto judge's fired veto check)."""
+    its credits (a veto judge's fired veto check, a White Circle term's flagged veto policy)."""
 
     score: float | None
     metrics: dict[str, float] = field(default_factory=dict)
