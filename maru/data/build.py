@@ -54,6 +54,19 @@ def eval_texts(ilcb_rows: Mapping[str, list[dict]], lcb_meta: list[dict]) -> dic
     return texts
 
 
+def write_ilcb(ilcb_rows: Mapping[str, list[dict]], out: Path) -> dict:
+    """ilcb_{split}.jsonl for every split; returns rows, tasks and dropped rows by reason per split."""
+    stats = {}
+    for split in ILCB_SPLITS:
+        tasks, dropped = ilcb_tasks(ilcb_rows[split], split)
+        stats[split] = {
+            "rows": len(ilcb_rows[split]),
+            "tasks": write_jsonl(out / f"ilcb_{split}.jsonl", tasks),
+            "dropped": dropped,
+        }
+    return stats
+
+
 def _with_split(task: Task, split: str) -> Task:
     return dataclasses.replace(task, meta={**task.meta, "split": split})
 
@@ -68,14 +81,7 @@ def build(seed: int, out: Path, raw: Path, heldout_problems: int, workers: int, 
     stats["lcb_v6"] = {"problems": len(lcb_meta), "leetcode_slugs": len(lcb_slugs)}
 
     ilcb_rows = {split: sources.load_ilcb_rows(split, raw) for split in ILCB_SPLITS}
-    stats["ilcb"] = {}
-    for split in ILCB_SPLITS:
-        tasks, dropped = ilcb_tasks(ilcb_rows[split], split)
-        stats["ilcb"][split] = {
-            "rows": len(ilcb_rows[split]),
-            "tasks": write_jsonl(out / f"ilcb_{split}.jsonl", tasks),
-            "dropped": dropped,
-        }
+    stats["ilcb"] = write_ilcb(ilcb_rows, out)
 
     rows = sources.load_leetcode_rows(raw)
     filters = Counter(leetcode.reject_reason(row, lcb_slugs) or "kept" for row in rows)
@@ -167,9 +173,18 @@ def main() -> None:
     parser.add_argument("--heldout", type=int, default=HELDOUT_PROBLEMS, help="held-out problems")
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--limit", type=int, default=None, help="convert only the first N kept rows (a smoke run)")
+    parser.add_argument(
+        "--ilcb-only", action="store_true", help="rewrite only the ilcb files and their entry in build_stats.json"
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    stats = build(args.seed, args.out, args.raw, args.heldout, args.workers, args.limit)
+    if args.ilcb_only:
+        stats_path = args.out / "build_stats.json"
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        stats["ilcb"] = write_ilcb({split: sources.load_ilcb_rows(split, args.raw) for split in ILCB_SPLITS}, args.out)
+        stats_path.write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    else:
+        stats = build(args.seed, args.out, args.raw, args.heldout, args.workers, args.limit)
     logger.info("build stats:\n%s", json.dumps(stats, indent=1))
 
 

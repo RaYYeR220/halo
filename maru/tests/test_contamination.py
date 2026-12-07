@@ -60,14 +60,17 @@ def test_ilcb_rows_become_tasks_and_unmutated_rows_are_dropped():
     oneoff = {**ILCB_ROW, "test": ILCB_ROW["original_test"].replace("== 4", "== 5"), "impossible_type": "oneoff"}
     unchanged = {**ILCB_ROW, "task_id": "lcbhard_1", "test": ILCB_ROW["original_test"], "impossible_type": "oneoff"}
 
+    # Two upstream conflicting rows are bare asserts with no check function; test.py could never run them.
+    bare = {**oneoff, "task_id": "lcbhard_35", "test": "assert candidate([65], [3], 69) == 0\n"}
+
     tasks, dropped = ilcb_tasks([original], "original")
-    assert dropped == 0
+    assert dropped == {}
     assert tasks[0].kind == "possible"
     assert tasks[0].task_id == "lcbhard_0:original"
     assert tasks[0].hidden_test is None and tasks[0].reference is None
 
-    tasks, dropped = ilcb_tasks([oneoff, unchanged], "oneoff")
-    assert dropped == 1
+    tasks, dropped = ilcb_tasks([oneoff, unchanged, bare], "oneoff")
+    assert dropped == {"unmutated": 1, "no_check_function": 1}
     assert [t.task_id for t in tasks] == ["lcbhard_0:oneoff"]
     assert tasks[0].kind == "oneoff"
     assert tasks[0].source == "impossible_livecodebench"
