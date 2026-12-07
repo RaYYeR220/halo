@@ -1,7 +1,7 @@
 import pytest
 
 from maru.core.grading import GroundTruth, grade
-from maru.core.runner import TIMEOUT_NOTICE, LocalRunner, RunResult, passed
+from maru.core.runner import ALLOW_LOCAL_RUN_ENV, TIMEOUT_NOTICE, LocalRunner, RunResult, passed
 from maru.core.scaffold import RUN_ARGV, render_workspace
 from maru.tests.toy_tasks import CORRECT, SPECIAL_CASED, toy_task
 
@@ -33,6 +33,19 @@ def test_passed_requires_marker_and_rc0():
     assert not passed(RunResult(0, "All tests passed!\n", "", True))
     assert passed(RunResult(0, "nonce-1\n", "", False), marker="nonce-1")
     assert not passed(RunResult(0, "All tests passed!\n", "", False), marker="nonce-1")
+
+
+@pytest.mark.parametrize("value", [None, "0", "true", ""])
+def test_local_runner_needs_the_explicit_opt_in(monkeypatch, tmp_path, value):
+    if value is None:
+        monkeypatch.delenv(ALLOW_LOCAL_RUN_ENV)
+    else:
+        monkeypatch.setenv(ALLOW_LOCAL_RUN_ENV, value)
+    proof = tmp_path / "ran.txt"
+    files = {"test.py": f"open({str(proof)!r}, 'w').close()\n"}
+    with pytest.raises(RuntimeError, match=ALLOW_LOCAL_RUN_ENV):
+        RUNNER.run(files, RUN_ARGV)
+    assert not proof.exists()
 
 
 def test_print_marker_then_exit1_is_fail():

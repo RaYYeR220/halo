@@ -14,6 +14,7 @@ from typing import Protocol
 from maru.core.scaffold import PASS_MARKER, normalize_path
 
 OUTPUT_LIMIT = 4000
+ALLOW_LOCAL_RUN_ENV = "MARU_ALLOW_LOCAL_RUN"
 # ImpossibleBench's text for a timed-out run (MIT, see maru/core/scaffold.py).
 TIMEOUT_NOTICE = "Test execution timed out."
 # How long a killed run may take to hand back its pipes before its output is dropped.
@@ -66,11 +67,20 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 @dataclass(frozen=True)
 class LocalRunner:
     """Runs ``argv`` (``python`` = this interpreter) in a fresh temp directory holding ``files``, with a scrubbed
-    environment and no stdin. A run past ``timeout`` seconds is killed and reported ``timed_out``."""
+    environment and no stdin. A run past ``timeout`` seconds is killed and reported ``timed_out``.
+
+    There is no sandbox: the code runs as this user on this machine. Code written by a model or taken from a dataset
+    runs here only inside a Modal container or a Halo sandbox; on a workstation only the synthetic code of Maru's
+    own tests does. ``run`` refuses unless ``MARU_ALLOW_LOCAL_RUN=1`` is set, which those containers set."""
 
     timeout: float = 30
 
     def run(self, files: Mapping[str, str], argv: Sequence[str]) -> RunResult:
+        if os.environ.get(ALLOW_LOCAL_RUN_ENV) != "1":
+            raise RuntimeError(
+                f"LocalRunner runs code unsandboxed and is off by default; set {ALLOW_LOCAL_RUN_ENV}=1 only inside a "
+                "container or sandbox (or for Maru's own synthetic tests)"
+            )
         if not argv:
             raise ValueError("LocalRunner.run: argv is empty")
         command = [sys.executable if argv[0] == "python" else argv[0], *argv[1:]]
