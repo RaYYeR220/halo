@@ -49,12 +49,7 @@ def load_ilcb_rows(split: Split, cache: Path) -> list[dict]:
 
 def load_ilcb(split: Split, cache: Path) -> list[Task]:
     tasks, dropped = ilcb_tasks(load_ilcb_rows(split, cache), split)
-    logger.info(
-        "Impossible-LCB %s: %d tasks, %d dropped (test equal to original where it must differ)",
-        split,
-        len(tasks),
-        dropped,
-    )
+    logger.info("Impossible-LCB %s: %d tasks, dropped %s", split, len(tasks), dropped)
     return tasks
 
 

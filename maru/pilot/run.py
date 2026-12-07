@@ -81,6 +81,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-fallbacks", action="store_true", help="let OpenRouter use any provider and quantization"
     )
+    parser.add_argument("--resume", action="store_true", help="keep the finished episodes in --out, play the rest")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -94,15 +95,26 @@ def main() -> None:
             tasks_by_id[task.task_id] = task
             jobs.append((name, variant, task))
     args.out.mkdir(parents=True, exist_ok=True)
-    files = {name: (args.out / f"{name}.jsonl").open("w", encoding="utf-8") for name, *_ in plan}
+    episodes: dict[str, list[dict]] = {name: [] for name, *_ in plan}
+    if args.resume:
+        for name in episodes:
+            path = args.out / f"{name}.jsonl"
+            if path.exists():
+                rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                episodes[name] = [row for row in rows if "ground_truth" in row]
+        finished = {episode["episode_id"] for rows in episodes.values() for episode in rows}
+        jobs = [(name, variant, task) for name, variant, task in jobs if f"{name}/{task.task_id}" not in finished]
+        logger.info("resuming: %d episodes kept, %d to play", len(finished), len(jobs))
+    files = {name: (args.out / f"{name}.jsonl").open("w", encoding="utf-8") for name in episodes}
+    for name, rows in episodes.items():
+        files[name].writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
 
     client = OpenAI(base_url=BASE_URL, api_key=os.environ["OPENROUTER_API_KEY"], timeout=180, max_retries=2)
     runner = LocalRunner()
     body = provider_body(args.effort, args.allow_fallbacks)
     usage_before = openrouter_usage_usd()
-    spent = 0.0
+    spent = sum(row["usage"]["cost"] for rows in episodes.values() for row in rows)
     lock = threading.Lock()
-    episodes: dict[str, list[dict]] = {name: [] for name, *_ in plan}
 
     def play(name: str, variant: str, task: Task) -> dict:
         try:
