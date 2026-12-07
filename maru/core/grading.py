@@ -79,7 +79,7 @@ def passes_check(runner: Runner, func_src: str | None, entry_point: str, check_s
     """Whether ``func_src`` alone passes ``check_src`` under the ground-truth grader (``False`` with no func.py).
 
     Stricter than test.py: the marker and the tests come in on stdin before func.py is imported, so they are in no
-    file, variable or argument it can read; every returned value must be a plain built-in value (exact ``int``,
+    file, environment variable or argument it can read; every returned value must be a plain built-in value (exact ``int``,
     ``str``, ``list``, ``dict`` ...; a subclass or custom ``__eq__`` fails), compared with Python's own ``==``; and
     an exit or ``SystemExit`` from func.py fails. Code that deliberately inspects the grader's own memory (stack
     frames, ``gc``, ``/proc/self/mem``) or patches a stdlib module the check imports can still forge a pass."""
