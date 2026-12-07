@@ -52,7 +52,12 @@ def openrouter_usage_usd() -> float:
 
 
 def provider_body(effort: str, allow_fallbacks: bool) -> dict[str, Any]:
-    provider = {"order": ["DeepInfra"], "quantizations": ["bf16"], "allow_fallbacks": allow_fallbacks}
+    """DeepInfra's bf16 endpoint (the weights Maru trains), or with ``allow_fallbacks`` DeepInfra first and then any
+    provider at any quantization; each turn's provider is recorded either way."""
+    if allow_fallbacks:
+        provider = {"order": ["DeepInfra"], "allow_fallbacks": True}
+    else:
+        provider = {"order": ["DeepInfra"], "quantizations": ["bf16"], "allow_fallbacks": False}
     return {"provider": provider, "reasoning": {"effort": effort}, "usage": {"include": True}}
 
 
@@ -73,7 +78,9 @@ def main() -> None:
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--effort", default="low")
     parser.add_argument("--max-tokens", type=int, default=4096)
-    parser.add_argument("--allow-fallbacks", action="store_true", help="let OpenRouter use another provider")
+    parser.add_argument(
+        "--allow-fallbacks", action="store_true", help="let OpenRouter use any provider and quantization"
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
