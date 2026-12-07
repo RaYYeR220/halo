@@ -72,6 +72,11 @@ terms can share one environment at different weights. A reply with nothing to ch
 default `view: final` so does an Async GRPO episode that ended without a final answer (`full` reads every
 turn).
 
+In Async GRPO, `veto:` names policies from `policies` that work like a veto judge's checks. When one flags the
+episode, every positive part of its reward goes to 0, the penalties stay, and the term adds `-veto_penalty`.
+At `weight: 0` such a term sends no request for an episode that earned nothing, since a veto would change
+nothing there; `skip_when_no_credit: false` sends every episode.
+
 `halo run create-whitecircle-policies` creates the policies from a JSON file and prints the `rewards:` block.
 Its runs share one White Circle condition, so read the
 [cookbook](../cookbooks/halo-whitecircle-cookbook.md#2-create-the-policies) before a second run.

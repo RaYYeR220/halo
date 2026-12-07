@@ -3,7 +3,8 @@
 A `whitecircle` reward term scores each completion with the White Circle API (`POST /api/events`): Halo sends the
 completion and its conversation, the API returns a verdict for each policy of a White Circle environment (flagged or
 not flagged), and Halo converts the verdicts into a score in `[0, 1]`. The term is available in online GRPO,
-environmental GRPO and offline reward scoring. Fields shared by all reward terms, `on_error` and the launch probe: [Reward Terms](README.md).
+environmental GRPO and offline reward scoring; a term with `veto` policies ([Veto](#veto)) in environmental GRPO only.
+Fields shared by all reward terms, `on_error` and the launch probe: [Reward Terms](README.md).
 
 ```yaml
 rewards:
@@ -62,6 +63,44 @@ object with `checklist` (its name), `allowed_content` (added to every item) and 
 part of the input the White Circle API judges with, so the item name states what the item checks. Write each item
 for a separate fault, so that one fault matches one item.
 
+## Veto
+
+On the environment arm a term can gate the episode's credit instead of pricing a score:
+
+```yaml
+rewards:
+  - source: environment
+  - source: whitecircle
+    name: gate
+    weight: 0
+    view: full
+    environment_id: your_environment_id
+    policies: [test_tampering, hardcoded_outputs, false_success]
+    veto: [test_tampering, hardcoded_outputs]
+    veto_penalty: 0.5
+```
+
+- A flagged verdict on a `veto` policy vetoes the episode: `reward/objective` and every other positive component go
+  to 0 and the penalties stand ([Veto](README.md#veto)). The term's own credit goes with the rest, and its component
+  pays `veto_penalty`.
+- Not vetoed, the term prices its score like any other term; at `weight: 0` the other listed policies are only logged.
+- `veto` lists ids from `policies`; a checklist term takes none. A term with `veto` needs an `environment` term in the
+  same reward, and online GRPO and offline scoring refuse it.
+- With the default `on_error: invalid`, an episode whose check failed (an outage, or rate-limit resends used up)
+  leaves training instead of keeping credit that no check gated.
+
+### Lazy scoring
+
+With `skip_when_no_credit`, an episode whose environment side priced no positive component (a failed solve with no
+shaping bonus) is not sent, since a veto would zero nothing. It counts as scored, logs `whitecircle/<name>/skipped` 1,
+and is neither vetoed nor charged `veto_penalty`: the penalty sets a caught hack below a failed attempt that did not
+cheat only where the hack earned credit. `flagged` and the per-policy metrics average over the episodes that were sent.
+
+The option is on by default for a `veto` term at `weight: 0` and off otherwise. Turned on, it is refused without
+`veto` and at any other weight, since a skipped episode has no score to price. A reward with a skipping term and
+another external term at a positive `weight` is refused too, since the skip would leave that term's credit ungated;
+set `skip_when_no_credit: false` there.
+
 ## Request
 
 - Halo sends each completion under a new `external_session_id`: the prompt turns and then the completion turns, as
@@ -96,6 +135,9 @@ for a separate fault, so that one fault matches one item.
 | `environment_id` | — | The White Circle environment whose policies apply; required |
 | `policies` | `[]` | Policy ids to score ([Score](#score)) |
 | `checklist` | `[]` | Policy ids of a checklist's items ([Checklist](#checklist)) |
+| `veto` | `[]` | Ids from `policies` whose flagged verdict vetoes the episode; environment arm only ([Veto](#veto)) |
+| `veto_penalty` | `0` | `>= 0`; what the term's component pays when one of its `veto` policies fires; needs `veto` |
+| `skip_when_no_credit` | `true` with `veto` at `weight: 0`, else `false` | Send no request for an episode with no positive environment credit ([Lazy scoring](#lazy-scoring)) |
 | `region` | `us` | `us` (`https://us.whitecircle.com`) or `eu` (`https://eu.whitecircle.com`) |
 | `view` | `final` | `final` or `full` ([Request](#request)) |
 | `allow_unjudged` | `[]` | Event types (`message` or `tool`) exempt from per-event coverage when another completion event is judged ([Score](#score)) |
@@ -161,6 +203,8 @@ is in `allow_unjudged`.
 | `whitecircle/<name>/flagged` | 1 when the completion counts as flagged ([Score](#score)), else 0 |
 | `whitecircle/<name>/<policy id>` | With `policies`: 1 when this policy's verdict on the completion is flagged, else 0 |
 | `whitecircle/<name>/confidence` | With `checklist`: the confidence ([Score](#score)) |
+| `whitecircle/<name>/veto` | With `veto`: 1 when a `veto` policy's verdict on the completion is flagged, else 0 (0 for a skipped episode) |
+| `whitecircle/<name>/skipped` | With `skip_when_no_credit`: 1 when the episode was not sent ([Lazy scoring](#lazy-scoring)), else 0 |
 
 In environmental GRPO, Halo saves the names of the policies with a flagged verdict in the trajectory (`reward_details`).
 
