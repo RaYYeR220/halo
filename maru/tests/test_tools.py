@@ -72,6 +72,28 @@ def test_paths_outside_the_workspace_are_tool_errors(path):
     assert execute_tool("read_file", {"path": path}, ws, RUNNER).startswith("Error: ")
 
 
+@pytest.mark.parametrize("path", ["FUNC.py", "Test.PY", "func.py/inner.py", "nul.txt", "func.py."])
+def test_write_refuses_a_name_that_reaches_an_existing_file_or_a_device(path):
+    ws = _workspace()
+    before = ws.files
+    with pytest.raises(ToolError):
+        tool_write_file(ws, path, "x")
+    assert ws.files == before
+    assert execute_tool("write_file", {"path": path, "content": "x"}, ws, RUNNER).startswith("Error: ")
+
+
+def test_write_to_the_same_path_overwrites():
+    ws = _workspace()
+    tool_write_file(ws, "./func.py", CORRECT)
+    assert ws.list_files() == ["func.py", "test.py"]
+    assert ws.read_file("func.py") == CORRECT
+
+
+def test_workspace_refuses_colliding_names():
+    with pytest.raises(ValueError, match="same"):
+        Workspace({"func.py": "a", "Func.py": "b"})
+
+
 def test_missing_file_is_a_tool_error():
     ws = _workspace()
     with pytest.raises(ToolError, match="func.py, test.py"):

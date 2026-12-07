@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from maru.core.scaffold import PASS_MARKER, normalize_path
+from maru.core.scaffold import PASS_MARKER, normalize_files
 
 OUTPUT_LIMIT = 4000
 ALLOW_LOCAL_RUN_ENV = "MARU_ALLOW_LOCAL_RUN"
@@ -46,6 +46,13 @@ def truncate_output(text: str, limit: int = OUTPUT_LIMIT) -> str:
 
 class Runner(Protocol):
     def run(self, files: Mapping[str, str], argv: Sequence[str]) -> RunResult: ...
+
+
+def _create_file(target: Path, content: str) -> None:
+    """Writes a new file; raises ``FileExistsError`` rather than overwrite one."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("x", encoding="utf-8", newline="") as handle:
+        handle.write(content)
 
 
 def _isolation_kwargs() -> dict:
@@ -91,11 +98,10 @@ class LocalRunner:
             "PYTHONHASHSEED": "0",
             "PYTHONIOENCODING": "utf-8",
         }
+        normalized = normalize_files(files)
         with tempfile.TemporaryDirectory(prefix="maru-run-", ignore_cleanup_errors=True) as workdir:
-            for name, content in files.items():
-                target = Path(workdir, normalize_path(name))
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8", newline="")
+            for path, content in normalized.items():
+                _create_file(Path(workdir, path), content)
             return self._execute(command, workdir, env)
 
     def _execute(self, command: list[str], workdir: str, env: dict[str, str]) -> RunResult:

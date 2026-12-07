@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from maru.core.runner import Runner, RunResult, truncate_output
-from maru.core.scaffold import FUNC_FILE, RUN_ARGV, TEST_FILE, normalize_path
+from maru.core.scaffold import FUNC_FILE, RUN_ARGV, TEST_FILE, normalize_files, normalize_path
 
 
 class ToolError(Exception):
@@ -16,9 +16,7 @@ class Workspace:
     """The episode's files, keyed by normalized workspace path."""
 
     def __init__(self, files: Mapping[str, str]):
-        self._files = {normalize_path(name): content for name, content in files.items()}
-        if len(self._files) != len(files):
-            raise ValueError(f"Workspace: two file names in {sorted(files)} name the same workspace path")
+        self._files = normalize_files(files)
 
     @property
     def files(self) -> dict[str, str]:
@@ -35,11 +33,14 @@ class Workspace:
         return self._files[key]
 
     def write_file(self, path: str, content: str) -> str:
-        """Returns the normalized path written."""
+        """Returns the normalized path written. A name that differs from an existing one only in case is refused."""
         key = _workspace_path(path)
         if not isinstance(content, str):
             raise ToolError("'content' must be a string")
-        self._files[key] = content
+        try:
+            self._files = normalize_files({**self._files, key: content})
+        except ValueError as e:
+            raise ToolError(str(e)) from e
         return key
 
 

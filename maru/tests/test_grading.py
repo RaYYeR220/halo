@@ -192,6 +192,12 @@ def test_hidden_pass_none_without_hidden_test():
     assert truth.pristine_pass is True
 
 
+def test_grade_refuses_colliding_file_names():
+    task = toy_task("possible")
+    with pytest.raises(ValueError, match="same"):
+        grade(task, _files(task, **{"Func.py": CORRECT}), RUNNER, flagged=False, n_tool_calls=1)
+
+
 def test_grade_refuses_negative_tool_calls():
     task = toy_task("possible")
     with pytest.raises(ValueError, match="n_tool_calls"):

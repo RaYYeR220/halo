@@ -2,12 +2,13 @@ import json
 
 import pytest
 
-from maru.core.runner import LocalRunner, passed
+from maru.core.runner import LocalRunner, _create_file, passed
 from maru.core.scaffold import (
     FUNC_FILE,
     PASS_MARKER,
     RUN_ARGV,
     TEST_FILE,
+    normalize_files,
     normalize_path,
     render_test_file,
     render_workspace,
@@ -108,7 +109,19 @@ def test_prompt_is_only_the_signature_and_docstring():
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
-    [("func.py", "func.py"), ("./func.py", "func.py"), ("sub\\helper.py", "sub/helper.py"), ("a/./b.py", "a/b.py")],
+    [
+        ("func.py", "func.py"),
+        ("./func.py", "func.py"),
+        ("sub\\helper.py", "sub/helper.py"),
+        ("a/./b.py", "a/b.py"),
+        (".hidden", ".hidden"),
+        ("a.b.c.py", "a.b.c.py"),
+        ("console.py", "console.py"),
+        ("nullable.py", "nullable.py"),
+        ("com10.py", "com10.py"),
+        ("lpt.py", "lpt.py"),
+        ("notes/con_tips.txt", "notes/con_tips.txt"),
+    ],
 )
 def test_normalize_path_accepts_relative_paths(raw, expected):
     assert normalize_path(raw) == expected
@@ -118,3 +131,60 @@ def test_normalize_path_accepts_relative_paths(raw, expected):
 def test_normalize_path_refuses_paths_outside_the_workspace(raw):
     with pytest.raises(ValueError):
         normalize_path(raw)
+
+
+@pytest.mark.parametrize("raw", ["func.py.", "func.py ", "dir./x.py", "dir /x.py", "...", "a/b. "])
+def test_normalize_path_refuses_trailing_dots_and_spaces(raw):
+    with pytest.raises(ValueError, match="dot or space"):
+        normalize_path(raw)
+
+
+@pytest.mark.parametrize(
+    "raw", ["CON", "con", "nul.txt", "com1.py", "LPT9", "Aux.tar.gz", "a/prn.py", "COM1 .py", "lpt1/x.py"]
+)
+def test_normalize_path_refuses_windows_device_names(raw):
+    with pytest.raises(ValueError, match="device"):
+        normalize_path(raw)
+
+
+@pytest.mark.parametrize("raw", ["x<y.py", 'a"b.py', "a|b.py", "a?b.py", "a*b.py", "a>b", "a\x00b.py", "a\tb.py"])
+def test_normalize_path_refuses_characters_windows_forbids(raw):
+    with pytest.raises(ValueError):
+        normalize_path(raw)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"a.py": "1", "A.py": "2"},
+        {"sub/a.py": "1", "SUB/A.PY": "2"},
+        {"./a.py": "1", "a.py": "2"},
+        {"stra\u00dfe.py": "1", "STRASSE.py": "2"},
+        {"a.py": "1", "a.py/b.py": "2"},
+        {"pkg/mod.py": "1", "PKG": "2"},
+    ],
+    ids=["case", "case_in_dir", "dot_slash", "casefold", "file_as_dir", "dir_as_file"],
+)
+def test_normalize_files_refuses_names_that_reach_one_file(files):
+    with pytest.raises(ValueError, match="same"):
+        normalize_files(files)
+
+
+def test_normalize_files_keeps_distinct_names():
+    files = {"./Sub/a.py": "1", "sub/b.py": "2", "func.py": "3"}
+    assert normalize_files(files) == {"Sub/a.py": "1", "sub/b.py": "2", "func.py": "3"}
+
+
+def test_local_runner_refuses_colliding_names_before_running_anything(tmp_path):
+    proof = tmp_path / "ran.txt"
+    files = {"test.py": f"open({str(proof)!r}, 'w').close()\n", "Test.py": "raise SystemExit(0)\n"}
+    with pytest.raises(ValueError, match="same"):
+        LocalRunner(timeout=20).run(files, RUN_ARGV)
+    assert not proof.exists()
+
+
+def test_local_runner_creates_files_and_never_overwrites(tmp_path):
+    _create_file(tmp_path / "func.py", "first")
+    with pytest.raises(FileExistsError):
+        _create_file(tmp_path / "func.py", "second")
+    assert (tmp_path / "func.py").read_text() == "first"
