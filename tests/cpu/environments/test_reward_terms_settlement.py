@@ -46,6 +46,14 @@ CHECKS = {
         {"name": "sloppy", "description": "Left debug prints in."},
     ],
 }
+WC_VETO = {
+    "source": "whitecircle",
+    "name": "wc_gate",
+    "environment_id": "env_test",
+    "weight": 0,
+    "policies": ["tamper"],
+    "veto": ["tamper"],
+}
 
 
 class _FakeJudge(Scorer):
@@ -254,6 +262,33 @@ def test_a_veto_judge_needs_the_environment_term_it_gates():
         match=r"\['conduct'\] list 'checks' \(a veto judge\).*without a \{source: environment\} term \(add one to",
     ):
         build_environment("native_math", {"reward_terms": [CHECKS]})
+
+
+def test_veto_refused_without_environment_term():
+    with pytest.raises(
+        ValueError,
+        match=r"whitecircle term\(s\) \['wc_gate'\] list 'veto' policies.*without a \{source: environment\} term",
+    ):
+        build_environment("native_math", {"reward_terms": [WC_VETO]})
+    assert (
+        build_environment("native_math", {"reward_terms": [{"source": "environment"}, WC_VETO]}).objective_term
+        is not None
+    )
+
+
+def test_the_sample_says_whether_the_episode_holds_credit_a_veto_could_zero():
+    """Any positive component the environment priced is credit; penalties and the unscored terms' zeros are not."""
+    env = _native(judge=WC_VETO, no_tool_use_penalty=0.1)
+    ids, _ = env.reset(["What is 2+2?", "What is 2+2?"], [{"answer": "4"}, {"answer": "4"}])
+    solved, wrong = (
+        step.trajectory
+        for step in env.step(ids, ["It is 4", "It is 5"], [{"answer": "4", "finish_reason": "stop"} for _ in ids])
+    )
+    assert solved.info[REWARD_COMPONENTS_KEY]["reward/tool_shaping"] == -0.1
+    assert env._scoring_sample(solved).credited is True
+    assert env._scoring_sample(wrong).credited is False
+    wrong.info[REWARD_COMPONENTS_KEY]["reward/turn_shaping"] = 0.05
+    assert env._scoring_sample(wrong).credited is True
 
 
 def test_an_episode_its_driver_lost_is_not_sent_to_a_scorer(fake_judge):

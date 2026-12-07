@@ -238,6 +238,7 @@ class EpisodeScoringMixin:
             reference=self._scoring_reference(trajectory),
             tools=self.get_tools_schema() or None,
             facts=self._episode_facts(trajectory),
+            credited=any(value > 0 for value in trajectory.info.get(REWARD_COMPONENTS_KEY, {}).values()),
         )
 
     @staticmethod

@@ -22,6 +22,7 @@ from halo.rewards.terms import (
     RewardModelBackend,
     RewardModelTerm,
     View,
+    WhiteCircleTerm,
     parse_reward_terms,
     resolve_environment_checks,
     sources_of,
@@ -36,6 +37,7 @@ CHECKS = [
 ]
 JUDGE_SPEC = {"source": "judge", "name": "q", "requirements": REQUIREMENTS}
 RM_SPEC = {"source": "reward_model", "name": "p", "url": "http://x", "model": "m"}
+WC_SPEC = {"source": "whitecircle", "name": "gate", "environment_id": "env_test", "policies": ["tamper", "style"]}
 
 
 def test_terms_parse_with_their_defaults():
@@ -400,6 +402,52 @@ def test_environment_checks_defer_a_veto_judge_s_checks_to_its_environment():
         OnlineGRPOScriptArguments(rewards=[spec])
     with pytest.raises(ValueError, match="declares none"):
         RewardComposer([EnvironmentTerm(), term])
+
+
+def test_veto_must_be_subset_of_policies():
+    """A veto reads a listed policy's own verdict; an outage of a veto term still voids the episode by default."""
+    (term,) = parse_reward_terms([{**WC_SPEC, "weight": 0, "veto": ["tamper"]}], ENVIRONMENT_REWARD_SOURCES)
+    assert term.veto == ("tamper",) and term.veto_penalty == 0.0 and term.skip_when_no_credit is True
+    assert term.on_error is OnError.INVALID
+    with pytest.raises(ValueError, match=r"rewards\[0\].*veto policies \['other'\] are not in policies"):
+        parse_reward_terms([{**WC_SPEC, "veto": ["tamper", "other"]}], ENVIRONMENT_REWARD_SOURCES)
+    with pytest.raises(ValueError, match=r"veto policies \['tamper'\] are not in policies \[\]"):
+        WhiteCircleTerm(name="gate", environment_id="env_test", veto=["tamper"])
+    with pytest.raises(ValueError, match="veto must be a list of policy ids"):
+        WhiteCircleTerm(name="gate", environment_id="env_test", policies=["tamper"], veto="tamper")
+    with pytest.raises(ValueError, match="unique"):
+        WhiteCircleTerm(name="gate", environment_id="env_test", policies=["tamper"], veto=["tamper", "tamper"])
+
+
+def test_veto_refused_with_checklist():
+    with pytest.raises(ValueError, match="checklist"):
+        WhiteCircleTerm(name="gate", environment_id="env_test", checklist=["item_1", "item_2"], veto=["item_1"])
+
+
+def test_skip_when_no_credit_defaults_on_for_an_unpriced_veto_term_only():
+    policies = {"name": "gate", "environment_id": "env_test", "policies": ["tamper"]}
+    assert WhiteCircleTerm(**policies, weight=0.0, veto=["tamper"]).skip_when_no_credit is True
+    # A priced term's score counts on every episode, so it is always sent.
+    assert WhiteCircleTerm(**policies, veto=["tamper"]).skip_when_no_credit is False
+    assert WhiteCircleTerm(**policies, weight=0.0).skip_when_no_credit is False
+    explicit = WhiteCircleTerm(**policies, weight=0.0, veto=["tamper"], skip_when_no_credit=False)
+    assert explicit.skip_when_no_credit is False
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"veto_penalty": 0.5}, "veto_penalty charges a vetoed episode"),
+        ({"weight": 0.0, "skip_when_no_credit": True}, "skip_when_no_credit skips"),
+        ({"veto": ["tamper"], "veto_penalty": -0.1}, "veto_penalty must be >= 0"),
+        ({"veto": ["tamper"], "veto_penalty": float("nan")}, "veto_penalty must be a finite number"),
+        ({"veto": ["tamper"], "skip_when_no_credit": True}, "set weight 0"),
+        ({"veto": ["tamper"], "weight": 0.0, "skip_when_no_credit": "yes"}, "true or false"),
+    ],
+)
+def test_a_veto_penalty_or_skip_that_means_nothing_is_refused(options, message):
+    with pytest.raises(ValueError, match=message):
+        WhiteCircleTerm(name="gate", environment_id="env_test", policies=["tamper"], **options)
 
 
 def test_a_judge_context_file_is_read_into_its_context_when_a_config_parses(tmp_path):

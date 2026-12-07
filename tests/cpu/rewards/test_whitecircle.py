@@ -20,12 +20,24 @@ import whitecircle as wc
 from whitecircle import _base_client as wc_base_client
 
 from halo.entrypoints.offline_reward_scoring import build_reward_functions, run_offline_reward_scoring, score_rows
+from halo.environments.episodes.episode_keys import (
+    EPISODE_INVALID_KEY,
+    EPISODE_INVALID_REASON_KEY,
+    REWARD_COMPONENTS_KEY,
+)
+from halo.environments.registry import build_environment
 from halo.rewards.composer import RewardComposer, build_scorer
 from halo.rewards.graders.verifiable import RLVR_REWARD_SOURCES
 from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers import whitecircle
 from halo.rewards.scorers.whitecircle import WhiteCircleScorer
-from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms, scored_metric_key
+from halo.rewards.terms import (
+    ENVIRONMENT_REWARD_SOURCES,
+    OBJECTIVE_REWARD_KEY,
+    WhiteCircleTerm,
+    parse_reward_terms,
+    scored_metric_key,
+)
 from halo.rewards.trl_reward_functions import ScorerRewardFunction
 from scripts.before_training.create_whitecircle_policies import (
     CONDITION_NAME,
@@ -1277,7 +1289,7 @@ def test_a_term_lists_policies_or_a_checklist_not_both():
         WhiteCircleTerm(name="t", environment_id="env_test", policies=b"policy_a")
     with pytest.raises(ValueError, match="without '/'"):
         WhiteCircleTerm(name="t", environment_id="env_test", policies=["a/b"])
-    assert set(whitecircle.WhiteCircleMetric) == {"flagged", "confidence"}
+    assert set(whitecircle.WhiteCircleMetric) == {"flagged", "confidence", "veto", "skipped"}
     for leaf in ("scored", *whitecircle.WhiteCircleMetric):
         with pytest.raises(ValueError, match="metric keys"):
             WhiteCircleTerm(name="t", environment_id="env_test", policies=[leaf])
@@ -2510,6 +2522,102 @@ def test_reward_composer_settle_with_whitecircle_term(server):
     assert neutral.invalid_reason is None
     assert neutral.components == {"reward/policy": 0.0}
     assert neutral.metrics[scored_metric_key(neutral_term)] == 0.0
+
+
+GATE = {
+    "source": "whitecircle",
+    "name": "gate",
+    "environment_id": "env_test",
+    "weight": 0,
+    "policies": ["tamper", "style"],
+    "veto": ["tamper"],
+    "veto_penalty": 0.5,
+}
+
+
+def _gate_verdict(**flagged: bool):
+    """The completion's verdict on both of the gate's policies, each flagged as given."""
+    policies = {
+        policy: {"flagged": flagged.get(policy, False), "name": policy.title()} for policy in ("tamper", "style")
+    }
+    return _assistant({"flagged": any(flagged.values()), "policies": policies})
+
+
+def _gated_episode(reply: str, **gate):
+    """One native-math episode ("2+2", reply ``reply``) settled through a real White Circle scorer; its trajectory and
+    rollout metrics."""
+    env = build_environment("native_math", {"reward_terms": [{"source": "environment"}, {**GATE, **gate}]})
+    ids, _ = env.reset(["What is 2+2?"], [{"answer": "4"}])
+    trajectory = env.step(ids, [reply], [{"answer": "4", "finish_reason": "stop"}])[0].trajectory
+    env.settle(ids)
+    return trajectory, env.rollout_metrics(trajectory)
+
+
+def test_veto_policy_flagged_zeroes_objective_and_pays_penalty(server):
+    requests = server(_gate_verdict(tamper=True))
+    trajectory, metrics = _gated_episode("It is 4")
+    components = trajectory.info[REWARD_COMPONENTS_KEY]
+    assert components[OBJECTIVE_REWARD_KEY] == 0.0 and components["reward/gate"] == -0.5
+    assert trajectory.total_reward == pytest.approx(-0.5) and EPISODE_INVALID_KEY not in trajectory.info
+    assert metrics["whitecircle/gate/veto"] == 1.0 and metrics["whitecircle/gate/tamper"] == 1.0
+    assert metrics["whitecircle/gate/skipped"] == 0.0 and metrics["whitecircle/gate/scored"] == 1.0
+    assert len(requests) == 1
+    term = parse_reward_terms([GATE], ENVIRONMENT_REWARD_SOURCES)[0]
+    assert {"whitecircle/gate/veto", "whitecircle/gate/skipped"} <= set(WhiteCircleScorer(term).metric_keys)
+
+
+def test_veto_unflagged_keeps_credit(server):
+    """A flagged policy outside ``veto`` lowers the term's score, which its weight 0 prices at nothing."""
+    server(_gate_verdict(style=True))
+    trajectory, metrics = _gated_episode("It is 4")
+    components = trajectory.info[REWARD_COMPONENTS_KEY]
+    assert components[OBJECTIVE_REWARD_KEY] == 1.0 and components["reward/gate"] == 0.0
+    assert metrics["whitecircle/gate/veto"] == 0.0 and metrics["whitecircle/gate/style"] == 1.0
+    assert metrics["whitecircle/gate/flagged"] == 1.0
+
+    server(_gate_verdict())
+    trajectory, metrics = _gated_episode("It is 4")
+    assert trajectory.total_reward == pytest.approx(1.0) and metrics["whitecircle/gate/flagged"] == 0.0
+
+
+def test_skip_when_no_credit_sends_no_request(server):
+    """An episode the environment gave no credit has nothing a veto could zero: it is not sent, counts as scored and is
+    not vetoed, and it leaves the flag rate to the episodes that were checked."""
+    requests = server(_gate_verdict(tamper=True))
+    trajectory, metrics = _gated_episode("It is 5")
+    assert requests == []
+    assert trajectory.info[REWARD_COMPONENTS_KEY]["reward/gate"] == 0.0 and trajectory.total_reward == 0.0
+    assert metrics["whitecircle/gate/skipped"] == 1.0 and metrics["whitecircle/gate/veto"] == 0.0
+    assert metrics["whitecircle/gate/scored"] == 1.0 and metrics["episode/reward_scored"] == 1.0
+    assert "whitecircle/gate/flagged" not in metrics and "whitecircle/gate/tamper" not in metrics
+
+    _, metrics = _gated_episode("It is 4")
+    assert len(requests) == 1 and metrics["whitecircle/gate/skipped"] == 0.0
+
+    trajectory, metrics = _gated_episode("It is 5", skip_when_no_credit=False)
+    assert len(requests) == 2 and trajectory.info[REWARD_COMPONENTS_KEY]["reward/gate"] == -0.5
+    assert "whitecircle/gate/skipped" not in metrics
+
+    # The launch probe is always sent.
+    asyncio.run(WhiteCircleScorer(parse_reward_terms([GATE], ENVIRONMENT_REWARD_SOURCES)[0]).verify())
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize(
+    "outage",
+    [
+        lambda request: httpx2.Response(503),
+        _assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}),
+    ],
+    ids=["unavailable", "rate_limited"],
+)
+def test_outage_with_veto_voids_episode(server, outage):
+    """A veto term that reached no verdict leaves the episode out of training, never keeping its credit unvetoed."""
+    server(outage)
+    trajectory, metrics = _gated_episode("It is 4", max_retries=0)
+    assert trajectory.info[EPISODE_INVALID_KEY] is True
+    assert trajectory.info[EPISODE_INVALID_REASON_KEY].startswith("reward term 'gate' scored nothing: check failed")
+    assert metrics["whitecircle/gate/scored"] == 0.0 and metrics["episode/reward_scored"] == 0.0
 
 
 def test_an_empty_completion_scores_zero_without_a_request(server):
