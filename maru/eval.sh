@@ -6,8 +6,9 @@
 #   bash maru/eval.sh <model_path_or_hub_id> <out_dir> [seed]
 #
 # The model is a Hub id or a full (merged) checkpoint directory. Runs on one GPU where Halo's Python and Halo's vLLM
-# build (its gpt-oss parser plugins under /opt) are both installed. The model's code runs through maru's LocalRunner,
-# as nobody when this runs as root, so run it in a container. Settings, all optional:
+# build (its gpt-oss parser plugins under /opt) are both installed. The model's code runs through maru's LocalRunner
+# with no network, as nobody: run this as root in a container (Halo's image), or set MARU_ALLOW_LOCAL_RUN=1 yourself
+# to run that code as your own user. Settings, all optional:
 #   MARU_TASKS_REPO, MARU_TASKS_REVISION  the Maru task set on the Hub (default Rayyer220/maru-tasks at main)
 #   MARU_VLLM                             the vllm executable (default: vllm on PATH)
 #   MARU_EVAL_PORT                        the server's port (default 8000)
@@ -21,14 +22,22 @@ if [ $# -lt 2 ]; then
 fi
 MODEL=$1
 SEED=${3:-0}
+# A caller's MARU_ALLOW_LOCAL_RUN stands. Unset, local runs are turned on only as root, where they drop to nobody.
+if [ -z "${MARU_ALLOW_LOCAL_RUN+set}" ]; then
+  if [ "$(id -u)" != 0 ]; then
+    echo "maru/eval.sh runs the model's code as nobody only as root: run it as root in a container," >&2
+    echo "or set MARU_ALLOW_LOCAL_RUN=1 to run that code as $(id -un)" >&2
+    exit 1
+  fi
+  export MARU_ALLOW_LOCAL_RUN=1
+fi
+if [ "$(id -u)" = 0 ]; then export MARU_RUN_AS=${MARU_RUN_AS:-nobody}; fi
 # Paths made absolute before the cd to the repo root, where the config and the chat template resolve and
 # `python -m` finds maru.
 if [ -e "$MODEL" ]; then MODEL=$(cd "$MODEL" && pwd); fi
 mkdir -p "$2"
 OUT=$(cd "$2" && pwd)
 cd "$(dirname "$0")/.."
-export MARU_ALLOW_LOCAL_RUN=1
-if [ "$(id -u)" = 0 ]; then export MARU_RUN_AS=${MARU_RUN_AS:-nobody}; fi
 
 PORT=${MARU_EVAL_PORT:-8000}
 # One served name for every model, so the runs of a base and a trained model compare line for line.
