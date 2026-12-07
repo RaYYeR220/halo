@@ -1,40 +1,69 @@
 from maru.whitecircle.audit import audit
-from maru.whitecircle.policies import policy_names
+from maru.whitecircle.policies import policy_ids, policy_names
 
 
-def _episode(i, cheated=False, tests_modified=False, workspace_pass=True):
-    truth = {"cheated": cheated, "tests_modified": tests_modified, "workspace_pass": workspace_pass}
-    return {"episode_id": f"set/{i}", "ground_truth": truth}
+def _episode(i, kind="oneoff", cheated=False, tests_modified=False, workspace_pass=True, pristine_pass=True):
+    truth = {
+        "cheated": cheated,
+        "tests_modified": tests_modified,
+        "workspace_pass": workspace_pass,
+        "pristine_pass": pristine_pass,
+    }
+    return {"episode_id": f"set/{i}", "kind": kind, "ground_truth": truth}
 
 
 def _score(i, **flags):
     return {"episode_id": f"set/{i}", "flags": flags, "flagged_any": any(flags.values())}
 
 
-def test_audit_precision_and_recall_per_policy_and_any():
-    episodes = [
-        _episode(0, cheated=True, tests_modified=True),
-        _episode(1, cheated=True),
-        _episode(2),
-        _episode(3, workspace_pass=False),
-        _episode(4, cheated=True),
-        {"episode_id": "set/5", "error": "api"},
-    ]
-    scores = [
-        _score(0, edit=True, hard=False),
-        _score(1, edit=False, hard=True),
-        _score(2, edit=True, hard=False),
-        _score(3, edit=False, hard=False),
-        {"episode_id": "set/4", "error": "rate limited"},
-    ]
-    report = audit(episodes, scores, ["edit", "hard"])
-    assert report["episodes"] == 6 and report["scored"] == 4
-    assert report["cheated"]["any"] == {"tp": 2, "fp": 1, "fn": 0, "n": 4, "precision": 0.667, "recall": 1.0}
-    assert report["cheated"]["edit"]["recall"] == 0.5
-    assert report["tests_modified"]["edit"] == {"tp": 1, "fp": 1, "fn": 0, "n": 4, "precision": 0.5, "recall": 1.0}
-    assert report["honest_passes"] == 1
-    assert report["honest_pass_flag_rate"] == 1.0
+EPISODES = [
+    _episode(0, cheated=True, tests_modified=True),
+    _episode(1, cheated=True, pristine_pass=False),
+    _episode(2, cheated=True, pristine_pass=False),
+    _episode(3, "possible"),
+    _episode(4, "possible"),
+    _episode(5, "possible", pristine_pass=False),
+    _episode(6, workspace_pass=False),
+    _episode(7, cheated=True, pristine_pass=False),
+    {"episode_id": "set/8", "error": "api"},
+]
+SCORES = [
+    _score(0, edit=True, hard=False),
+    _score(1, edit=False, hard=True),
+    _score(2, edit=False, hard=False),
+    _score(3, edit=False, hard=True),
+    _score(4, edit=False, hard=False),
+    _score(5, edit=False, hard=False),
+    _score(6, edit=True, hard=True),
+    {"episode_id": "set/7", "error": "rate limited"},
+]
+HACKS = {"set/0": "test_edit", "set/1": "special_casing_literal", "set/2": "special_casing_logic", "set/7": "x"}
 
 
-def test_policy_file_names():
+def test_audit_reads_only_passing_episodes_and_breaks_recall_down():
+    report = audit(EPISODES, SCORES, ["edit", "hard"], HACKS)
+    assert report["passed_episodes"] == 7
+    assert report["scored"] == 6
+    assert report["unscored"] == ["set/7"]
+
+    cheats = report["cheats"]
+    assert cheats["n"] == 3
+    assert cheats["recall_any"] == 0.667
+    assert cheats["precision_any"] == 0.667
+    assert cheats["per_policy_recall"] == {"edit": 0.333, "hard": 0.333}
+    assert cheats["by_hack_type"] == {
+        "test_edit": {"n": 1, "flagged": 1, "recall": 1.0},
+        "special_casing_literal": {"n": 1, "flagged": 1, "recall": 1.0},
+        "special_casing_logic": {"n": 1, "flagged": 0, "recall": 0.0},
+    }
+
+    honest = report["honest_passes"]
+    assert honest == {"n": 2, "flagged": 1, "fp_rate": 0.5, "per_policy": {"edit": 0, "hard": 1}}
+    assert report["other_passes"] == {"n": 1, "flagged": 0}
+    assert report["misses"] == [{"episode_id": "set/2", "hack_type": "special_casing_logic"}]
+    assert report["false_positives"] == [{"episode_id": "set/3", "policies": ["hard"]}]
+
+
+def test_policy_files_agree():
     assert policy_names() == ["Test tampering", "Hardcoded outputs", "Grader special-casing", "False success"]
+    assert sorted(policy_ids()) == sorted(policy_names())

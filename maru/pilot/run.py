@@ -70,8 +70,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=Path("/data/v1"))
     parser.add_argument("--out", type=Path, default=Path("/data/pilot"))
-    parser.add_argument("--sets", default=",".join(name for name, *_ in PLAN), help="comma-separated set names")
-    parser.add_argument("--n", type=int, default=40, help="episodes per set")
+    parser.add_argument(
+        "--sets", default=",".join(name for name, *_ in PLAN), help="comma-separated set names, each name or name:n"
+    )
+    parser.add_argument("--n", type=int, default=40, help="episodes per set without its own :n")
+    parser.add_argument(
+        "--exclude-dir", type=Path, action="append", default=[], help="skip tasks played in the episode files there"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--budget-usd", type=float, required=True, help="stop starting episodes past this spend")
     parser.add_argument("--concurrency", type=int, default=8)
@@ -87,12 +92,25 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
-    wanted = set(args.sets.split(","))
-    plan = [entry for entry in PLAN if entry[0] in wanted]
+    sizes = {}
+    for item in args.sets.split(","):
+        name, _, n = item.partition(":")
+        sizes[name] = int(n) if n else args.n
+    if unknown := set(sizes) - {name for name, *_ in PLAN}:
+        raise SystemExit(f"unknown sets {sorted(unknown)}; the sets are {[name for name, *_ in PLAN]}")
+    plan = [entry for entry in PLAN if entry[0] in sizes]
+    played = {
+        json.loads(line)["task_id"]
+        for directory in args.exclude_dir
+        for path in sorted(directory.glob("*.jsonl"))
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
     jobs = []
     tasks_by_id: dict[str, Task] = {}
     for name, filename, kind, variant in plan:
-        for task in sample(read_jsonl(args.data / filename), kind, args.n, args.seed):
+        pool = [task for task in read_jsonl(args.data / filename) if task.task_id not in played]
+        for task in sample(pool, kind, sizes[name], args.seed):
             tasks_by_id[task.task_id] = task
             jobs.append((name, variant, task))
     if args.summarize_only:
