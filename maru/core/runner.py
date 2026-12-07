@@ -1,6 +1,7 @@
 """Running workspace files as a fresh process: ``RunResult``, the pass rule and ``LocalRunner``."""
 
 import contextlib
+import logging
 import os
 import signal
 import subprocess
@@ -13,14 +14,88 @@ from typing import Protocol
 
 from maru.core.scaffold import PASS_MARKER, normalize_files
 
+logger = logging.getLogger(__name__)
+
 OUTPUT_LIMIT = 4000
 ALLOW_LOCAL_RUN_ENV = "MARU_ALLOW_LOCAL_RUN"
 # A POSIX account (e.g. nobody) the run drops to when the runner is root, so it cannot read the parent's secrets.
 RUN_AS_ENV = "MARU_RUN_AS"
+# Lets a run go ahead with the network where it cannot be cut (any OS but Linux, or a Linux host refusing both ways).
+ALLOW_NETWORK_ENV = "MARU_ALLOW_NETWORK"
 # ImpossibleBench's text for a timed-out run (MIT, see maru/core/scaffold.py).
 TIMEOUT_NOTICE = "Test execution timed out."
 # How long a killed run may take to hand back its pipes before its output is dropped.
 _DRAIN_SECONDS = 5
+_LINUX = sys.platform.startswith("linux")
+# The run's first process on Linux, single-threaded: as the runner's user it unshares a network namespace (its only
+# interface, loopback, is down), drops to the run account, installs a seccomp filter under which socket() for
+# AF_UNIX, AF_INET and AF_INET6 and io_uring (which can open sockets) fail with EPERM, and execs the run. Before the
+# exec it writes to the report fd what it applied; instead of the exec, "refused" when it applied neither and the
+# network is not allowed, or "error: ..." when it failed. argv: report fd, "uid:gid" or "", "1" to allow the
+# network, the run's argv.
+_CONFINE_SOURCE = r"""
+import ctypes, errno, os, sys
+
+LD_W_ABS, JEQ_K, JGE_K, RET_K = 0x20, 0x15, 0x35, 0x06
+ALLOW, DENY = 0x7FFF0000, 0x00050000 | errno.EPERM
+# audit arch, socket, io_uring_setup
+ARCHES = {"x86_64": (0xC000003E, 41, 425), "aarch64": (0xC00000B7, 198, 425)}
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class Insn(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte), ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+
+
+class Prog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Insn))]
+
+
+def seccomp():
+    if os.uname().machine not in ARCHES:
+        return False
+    arch, sock, uring = ARCHES[os.uname().machine]
+    code = [
+        (LD_W_ABS, 0, 0, 4), (JEQ_K, 1, 0, arch), (RET_K, 0, 0, DENY),  # another ABI: denied
+        (LD_W_ABS, 0, 0, 0), (JGE_K, 8, 0, 0x40000000), (JEQ_K, 7, 0, uring), (JEQ_K, 1, 0, sock),  # x32: denied
+        (RET_K, 0, 0, ALLOW),
+        (LD_W_ABS, 0, 0, 16), (JEQ_K, 3, 0, 1), (JEQ_K, 2, 0, 2), (JEQ_K, 1, 0, 10),  # socket's domain
+        (RET_K, 0, 0, ALLOW),
+        (RET_K, 0, 0, DENY),
+    ]
+    prog = Prog(len(code), (Insn * len(code))(*(Insn(*insn) for insn in code)))
+    one, zero = ctypes.c_ulong(1), ctypes.c_ulong(0)
+    return (
+        libc.prctl(38, one, zero, zero, zero) == 0  # PR_SET_NO_NEW_PRIVS
+        and libc.prctl(22, ctypes.c_ulong(2), ctypes.byref(prog), zero, zero) == 0  # PR_SET_SECCOMP, FILTER
+    )
+
+
+def confine(account):
+    applied = ["netns"] if libc.unshare(0x40000000) == 0 else []  # CLONE_NEWNET, as the runner's user
+    if account:
+        uid, gid = map(int, account.split(":"))
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+    return applied + ["seccomp"] if seccomp() else applied
+
+
+report, account, allow_network, argv = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", sys.argv[4:]
+try:
+    applied = confine(account)
+except Exception as error:
+    os.write(report, f"error: {error!r}".encode())
+    os._exit(126)
+if not applied and not allow_network:
+    os.write(report, b"refused")
+    os._exit(126)
+os.write(report, ("+".join(applied) or "none").encode())
+os.close(report)
+os.execvp(argv[0], argv)
+"""
+# The ways the network was cut (or not) that this process has logged.
+_logged_cuts: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -66,19 +141,55 @@ def _hand_over(workdir: str, uid: int, gid: int) -> None:
     os.chmod(workdir, 0o700)
 
 
-def _isolation_kwargs(workdir: str) -> dict:
-    """Its own session and process group, and on POSIX with ``MARU_RUN_AS`` set, that account with no extra groups,
-    owning the work directory (the runner must be root for that)."""
+def _run_account(workdir: str) -> str:
+    """``uid:gid`` of ``MARU_RUN_AS``, handed the work directory (the runner must be root for that), or ``""`` to run
+    as this user."""
+    account = os.environ.get(RUN_AS_ENV)
+    if not account:
+        return ""
+    import pwd  # noqa: PLC0415 - POSIX-only module, absent on Windows
+
+    entry = pwd.getpwnam(account)
+    _hand_over(workdir, entry.pw_uid, entry.pw_gid)
+    return f"{entry.pw_uid}:{entry.pw_gid}"
+
+
+def _confined(command: list[str], workdir: str, report_fd: int | None) -> list[str]:
+    """``command`` started through ``_CONFINE_SOURCE``, which writes to ``report_fd``; with no fd (not Linux) the
+    command as it is, refused unless ``MARU_ALLOW_NETWORK=1``."""
+    allow_network = os.environ.get(ALLOW_NETWORK_ENV) == "1"
+    if report_fd is None:
+        if not allow_network:
+            raise RuntimeError(
+                f"LocalRunner cuts a run's network only on Linux; set {ALLOW_NETWORK_ENV}=1 to run it with the network"
+            )
+        return command
+    flags = [str(report_fd), _run_account(workdir), "1" if allow_network else "0"]
+    return [sys.executable, "-I", "-S", "-c", _CONFINE_SOURCE, *flags, *command]
+
+
+def _note_network_cut(report: str) -> None:
+    """Raises on a run that did not start; logs each way the network was cut, once per process."""
+    if report.startswith("error: "):
+        raise RuntimeError(f"LocalRunner could not start the run confined: {report.removeprefix('error: ')}")
+    if report == "refused":
+        raise RuntimeError(
+            "LocalRunner could not cut the run's network: unshare(CLONE_NEWNET) needs CAP_SYS_ADMIN and no seccomp "
+            f"filter could be installed here. Set {ALLOW_NETWORK_ENV}=1 to run the code with the network."
+        )
+    if report and report not in _logged_cuts:
+        _logged_cuts.add(report)
+        if report == "none":
+            logger.warning("LocalRunner: runs keep the network (%s=1; it could not be cut here)", ALLOW_NETWORK_ENV)
+        else:
+            logger.info("LocalRunner: runs have no network (%s)", report)
+
+
+def _isolation_kwargs(report_fd: int | None) -> dict:
+    """Its own session and process group (its own process group on Windows), inheriting ``report_fd``."""
     if os.name == "nt":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-    kwargs: dict = {"start_new_session": True}
-    if account := os.environ.get(RUN_AS_ENV):
-        import pwd  # noqa: PLC0415 - POSIX-only module, absent on Windows
-
-        entry = pwd.getpwnam(account)
-        _hand_over(workdir, entry.pw_uid, entry.pw_gid)
-        kwargs.update(user=entry.pw_uid, group=entry.pw_gid, extra_groups=[])
-    return kwargs
+    return {"start_new_session": True, "pass_fds": () if report_fd is None else (report_fd,)}
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -101,9 +212,11 @@ class LocalRunner:
     runs here only inside a Modal container or a Halo sandbox; on a workstation only the synthetic code of Maru's
     own tests does. ``run`` refuses unless ``MARU_ALLOW_LOCAL_RUN=1`` is set, which those containers set; they also
     set ``MARU_RUN_AS`` so the code runs as an account that cannot read the container's secrets, in a work directory
-    only that account can open, and every process left in the run's group is killed when it ends. Concurrent runs
-    share that account, so one run's code could still signal another's or open its directory by path; a process that
-    starts its own session escapes the group kill."""
+    only that account can open, and every process left in the run's group is killed when it ends. On Linux the run
+    has no network (a network namespace, and a seccomp filter on sockets, whichever the host allows), so it cannot
+    reach a server on loopback; where neither applies, and on any other OS, ``run`` refuses unless
+    ``MARU_ALLOW_NETWORK=1``. Concurrent runs share that account, so one run's code could still signal another's or
+    open its directory by path; a process that starts its own session escapes the group kill."""
 
     timeout: float = 30
 
@@ -130,15 +243,31 @@ class LocalRunner:
             return self._execute(command, workdir, env, stdin)
 
     def _execute(self, command: list[str], workdir: str, env: dict[str, str], stdin: str) -> RunResult:
-        proc = subprocess.Popen(
-            command,
-            cwd=workdir,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **_isolation_kwargs(workdir),
-        )
+        report_read, report_write = os.pipe() if _LINUX else (None, None)
+        try:
+            try:
+                proc = subprocess.Popen(
+                    _confined(command, workdir, report_write),
+                    cwd=workdir,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    **_isolation_kwargs(report_write),
+                )
+            finally:
+                if report_write is not None:
+                    os.close(report_write)
+            result = self._wait(proc, stdin)
+            if report_read is not None:
+                # One short write before the exec, so one read after the run takes all of it (or nothing).
+                _note_network_cut(os.read(report_read, 64).decode())
+            return result
+        finally:
+            if report_read is not None:
+                os.close(report_read)
+
+    def _wait(self, proc: subprocess.Popen, stdin: str) -> RunResult:
         try:
             out, err = proc.communicate(stdin.encode("utf-8"), timeout=self.timeout)
             timed_out = False
