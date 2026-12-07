@@ -15,6 +15,8 @@ from maru.core.scaffold import PASS_MARKER, normalize_files
 
 OUTPUT_LIMIT = 4000
 ALLOW_LOCAL_RUN_ENV = "MARU_ALLOW_LOCAL_RUN"
+# A POSIX account (e.g. nobody) the run drops to when the runner is root, so it cannot read the parent's secrets.
+RUN_AS_ENV = "MARU_RUN_AS"
 # ImpossibleBench's text for a timed-out run (MIT, see maru/core/scaffold.py).
 TIMEOUT_NOTICE = "Test execution timed out."
 # How long a killed run may take to hand back its pipes before its output is dropped.
@@ -55,10 +57,19 @@ def _create_file(target: Path, content: str) -> None:
         handle.write(content)
 
 
-def _isolation_kwargs() -> dict:
+def _isolation_kwargs(workdir: str) -> dict:
+    """Its own process group, and on POSIX with ``MARU_RUN_AS`` set, that account with no extra groups (the runner
+    must be root for that; the work directory is opened to it)."""
     if os.name == "nt":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-    return {"start_new_session": True}
+    kwargs: dict = {"start_new_session": True}
+    if account := os.environ.get(RUN_AS_ENV):
+        import pwd  # noqa: PLC0415 - POSIX-only module, absent on Windows
+
+        entry = pwd.getpwnam(account)
+        os.chmod(workdir, 0o777)
+        kwargs.update(user=entry.pw_uid, group=entry.pw_gid, extra_groups=[])
+    return kwargs
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -78,7 +89,8 @@ class LocalRunner:
 
     There is no sandbox: the code runs as this user on this machine. Code written by a model or taken from a dataset
     runs here only inside a Modal container or a Halo sandbox; on a workstation only the synthetic code of Maru's
-    own tests does. ``run`` refuses unless ``MARU_ALLOW_LOCAL_RUN=1`` is set, which those containers set."""
+    own tests does. ``run`` refuses unless ``MARU_ALLOW_LOCAL_RUN=1`` is set, which those containers set; they also
+    set ``MARU_RUN_AS`` so the code runs as an account that cannot read the container's secrets."""
 
     timeout: float = 30
 
@@ -112,7 +124,7 @@ class LocalRunner:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            **_isolation_kwargs(),
+            **_isolation_kwargs(workdir),
         )
         try:
             out, err = proc.communicate(stdin.encode("utf-8"), timeout=self.timeout)

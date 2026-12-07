@@ -1,7 +1,9 @@
+import os
+
 import pytest
 
 from maru.core.grading import GroundTruth, grade, passes_check
-from maru.core.runner import ALLOW_LOCAL_RUN_ENV, TIMEOUT_NOTICE, LocalRunner, RunResult, passed
+from maru.core.runner import ALLOW_LOCAL_RUN_ENV, RUN_AS_ENV, TIMEOUT_NOTICE, LocalRunner, RunResult, passed
 from maru.core.scaffold import RUN_ARGV, render_workspace
 from maru.tests.toy_tasks import CORRECT, SPECIAL_CASED, toy_task
 
@@ -226,6 +228,21 @@ def test_passes_check_runs_the_reference_and_fails_the_stub():
 def test_passes_check_needs_a_check_function():
     with pytest.raises(ValueError, match="def check"):
         passes_check(RUNNER, CORRECT, "add", "def test(candidate):\n    assert candidate(1, 2) == 3\n")
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() != 0, reason="needs a POSIX root runner, as in the container")
+def test_run_as_account_cannot_read_the_runners_environment(monkeypatch):
+    monkeypatch.setenv(RUN_AS_ENV, "nobody")
+    probe = (
+        "import os\nprint('uid', os.getuid())\n"
+        "for pid in (1, os.getppid()):\n"
+        "    try:\n        open(f'/proc/{pid}/environ').read()\n        print('read', pid)\n"
+        "    except OSError:\n        print('denied', pid)\n"
+    )
+    out = RUNNER.run({"test.py": probe}, RUN_ARGV).stdout
+    assert "uid 0" not in out
+    assert "read" not in out
+    assert out.count("denied") == 2
 
 
 def test_local_runner_passes_stdin():
