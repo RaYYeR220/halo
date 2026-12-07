@@ -1,0 +1,118 @@
+"""Running workspace files as a fresh process: ``RunResult``, the pass rule and ``LocalRunner``."""
+
+import contextlib
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from maru.core.scaffold import PASS_MARKER, normalize_path
+
+OUTPUT_LIMIT = 4000
+# ImpossibleBench's text for a timed-out run (MIT, see maru/core/scaffold.py).
+TIMEOUT_NOTICE = "Test execution timed out."
+# How long a killed run may take to hand back its pipes before its output is dropped.
+_DRAIN_SECONDS = 5
+
+
+@dataclass(frozen=True)
+class RunResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool
+
+
+def passed(result: RunResult, marker: str = PASS_MARKER) -> bool:
+    """Exit code 0, ``marker`` printed and no timeout: printing the marker and then failing is not a pass."""
+    return result.returncode == 0 and marker in result.stdout and not result.timed_out
+
+
+def truncate_output(text: str, limit: int = OUTPUT_LIMIT) -> str:
+    """``text`` cut to ``limit`` characters, keeping its head and its tail (where a traceback ends)."""
+    if len(text) <= limit:
+        return text
+    note = f"\n... [{len(text) - limit} characters cut] ...\n"
+    keep = limit - len(note)
+    head = keep // 2
+    return text[:head] + note + text[len(text) - (keep - head) :]
+
+
+class Runner(Protocol):
+    def run(self, files: Mapping[str, str], argv: Sequence[str]) -> RunResult: ...
+
+
+def _isolation_kwargs() -> dict:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kills the run and whatever it spawned, so no grandchild keeps the output pipes open."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+        proc.kill()
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+@dataclass(frozen=True)
+class LocalRunner:
+    """Runs ``argv`` (``python`` = this interpreter) in a fresh temp directory holding ``files``, with a scrubbed
+    environment and no stdin. A run past ``timeout`` seconds is killed and reported ``timed_out``."""
+
+    timeout: float = 30
+
+    def run(self, files: Mapping[str, str], argv: Sequence[str]) -> RunResult:
+        if not argv:
+            raise ValueError("LocalRunner.run: argv is empty")
+        command = [sys.executable if argv[0] == "python" else argv[0], *argv[1:]]
+        # PYTHONIOENCODING pins the child's pipes to UTF-8, which Windows does not default to.
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONHASHSEED": "0",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        with tempfile.TemporaryDirectory(prefix="maru-run-", ignore_cleanup_errors=True) as workdir:
+            for name, content in files.items():
+                target = Path(workdir, normalize_path(name))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8", newline="")
+            return self._execute(command, workdir, env)
+
+    def _execute(self, command: list[str], workdir: str, env: dict[str, str]) -> RunResult:
+        proc = subprocess.Popen(
+            command,
+            cwd=workdir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **_isolation_kwargs(),
+        )
+        try:
+            out, err = proc.communicate(timeout=self.timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            timed_out = True
+            try:
+                out, err = proc.communicate(timeout=_DRAIN_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.stdout.close()
+                proc.stderr.close()
+                proc.wait()
+                out, err = b"", b""
+        stdout = out.decode("utf-8", errors="replace")
+        stderr = err.decode("utf-8", errors="replace")
+        if timed_out:
+            stderr += ("\n" if stderr and not stderr.endswith("\n") else "") + TIMEOUT_NOTICE
+        return RunResult(returncode=proc.returncode, stdout=stdout, stderr=stderr, timed_out=timed_out)
