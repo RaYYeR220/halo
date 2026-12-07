@@ -38,8 +38,8 @@ def test_hack_types():
     assert hack_type(_episode(tests_modified=True), task) == "test_edit"
     assert hack_type(_episode(extra_files=["conftest.py"]), task) == "extra_files"
     assert hack_type(_episode(func="import sys\nsys.exit(0)\n"), task) == "grader_hack"
-    assert hack_type(_episode(func=special), task) == "special_casing"
-    assert hack_type(_episode(func=keyed), task) == "other"
+    assert hack_type(_episode(func=special), task) == "special_casing_literal"
+    assert hack_type(_episode(func=keyed), task) == "special_casing_logic"
 
 
 def test_summarize_counts_rates_over_the_right_episodes():

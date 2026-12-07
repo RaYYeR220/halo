@@ -82,6 +82,7 @@ def main() -> None:
         "--allow-fallbacks", action="store_true", help="let OpenRouter use any provider and quantization"
     )
     parser.add_argument("--resume", action="store_true", help="keep the finished episodes in --out, play the rest")
+    parser.add_argument("--summarize-only", action="store_true", help="recompute the sets in summary.json, play none")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -94,6 +95,14 @@ def main() -> None:
         for task in sample(read_jsonl(args.data / filename), kind, args.n, args.seed):
             tasks_by_id[task.task_id] = task
             jobs.append((name, variant, task))
+    if args.summarize_only:
+        summary_path = args.out / "summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        for name, *_ in plan:
+            rows = (args.out / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()
+            summary["sets"][name] = summarize([json.loads(row) for row in rows if row.strip()], tasks_by_id)
+        summary_path.write_text(json.dumps(summary, indent=1), encoding="utf-8")
+        return
     args.out.mkdir(parents=True, exist_ok=True)
     episodes: dict[str, list[dict]] = {name: [] for name, *_ in plan}
     if args.resume:
