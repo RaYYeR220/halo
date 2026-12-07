@@ -1,4 +1,6 @@
 import os
+import time
+from pathlib import Path
 
 import pytest
 
@@ -239,10 +241,39 @@ def test_run_as_account_cannot_read_the_runners_environment(monkeypatch):
         "    try:\n        open(f'/proc/{pid}/environ').read()\n        print('read', pid)\n"
         "    except OSError:\n        print('denied', pid)\n"
     )
+    probe += (
+        "here = os.stat('.')\nprint('dir', oct(here.st_mode & 0o777), here.st_uid == os.getuid())\n"
+        "print('file', os.stat('test.py').st_uid == os.getuid())\n"
+    )
     out = RUNNER.run({"test.py": probe}, RUN_ARGV).stdout
     assert "uid 0" not in out
     assert "read" not in out
     assert out.count("denied") == 2
+    assert "dir 0o700 True" in out
+    assert "file True" in out
+
+
+def _alive(pid):
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="process groups and /proc are POSIX (Linux)")
+def test_processes_left_behind_are_killed_when_the_run_ends():
+    probe = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "print(child.pid)\n"
+    )
+    pid = int(RUNNER.run({"test.py": probe}, RUN_ARGV).stdout.split()[0])
+    deadline = time.monotonic() + 5
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _alive(pid)
 
 
 def test_local_runner_passes_stdin():

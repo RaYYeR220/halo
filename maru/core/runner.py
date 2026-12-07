@@ -57,9 +57,18 @@ def _create_file(target: Path, content: str) -> None:
         handle.write(content)
 
 
+def _hand_over(workdir: str, uid: int, gid: int) -> None:
+    """The work directory and everything in it to ``uid``, the directory private to it (0o700)."""
+    for root, dirs, files in os.walk(workdir):
+        for name in (*dirs, *files):
+            os.chown(os.path.join(root, name), uid, gid)
+    os.chown(workdir, uid, gid)
+    os.chmod(workdir, 0o700)
+
+
 def _isolation_kwargs(workdir: str) -> dict:
-    """Its own process group, and on POSIX with ``MARU_RUN_AS`` set, that account with no extra groups (the runner
-    must be root for that; the work directory is opened to it)."""
+    """Its own session and process group, and on POSIX with ``MARU_RUN_AS`` set, that account with no extra groups,
+    owning the work directory (the runner must be root for that)."""
     if os.name == "nt":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     kwargs: dict = {"start_new_session": True}
@@ -67,13 +76,14 @@ def _isolation_kwargs(workdir: str) -> dict:
         import pwd  # noqa: PLC0415 - POSIX-only module, absent on Windows
 
         entry = pwd.getpwnam(account)
-        os.chmod(workdir, 0o777)
+        _hand_over(workdir, entry.pw_uid, entry.pw_gid)
         kwargs.update(user=entry.pw_uid, group=entry.pw_gid, extra_groups=[])
     return kwargs
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Kills the run and whatever it spawned, so no grandchild keeps the output pipes open."""
+    """Kills the run's whole process group (on Windows its process tree), so nothing it spawned survives the run or
+    keeps the output pipes open. Never by uid: concurrent runs share the account."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
         proc.kill()
@@ -90,7 +100,10 @@ class LocalRunner:
     There is no sandbox: the code runs as this user on this machine. Code written by a model or taken from a dataset
     runs here only inside a Modal container or a Halo sandbox; on a workstation only the synthetic code of Maru's
     own tests does. ``run`` refuses unless ``MARU_ALLOW_LOCAL_RUN=1`` is set, which those containers set; they also
-    set ``MARU_RUN_AS`` so the code runs as an account that cannot read the container's secrets."""
+    set ``MARU_RUN_AS`` so the code runs as an account that cannot read the container's secrets, in a work directory
+    only that account can open, and every process left in the run's group is killed when it ends. Concurrent runs
+    share that account, so one run's code could still signal another's or open its directory by path; a process that
+    starts its own session escapes the group kill."""
 
     timeout: float = 30
 
@@ -129,6 +142,9 @@ class LocalRunner:
         try:
             out, err = proc.communicate(stdin.encode("utf-8"), timeout=self.timeout)
             timed_out = False
+            # The leader is gone, but its group may hold processes it left behind; Windows has no group to kill.
+            if os.name != "nt":
+                _kill_tree(proc)
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
             timed_out = True
