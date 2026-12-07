@@ -1,0 +1,97 @@
+# Smoke test of the Modal GPU layout (modal_app/gpu.py train): gpt-oss-20b, environmental GRPO with LoRA as in
+# examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml, on Halo's stock native_math
+# environment (calculate + python tools) over GSM8K, 4 prompts x 4 generations, 3 steps. An infrastructure check:
+# nothing here is tuned. The vLLM server is started by modal_app/gpu.py with the gpt-oss RL flags.
+#   B200:2  modal run modal_app/gpu.py::train --gpu B200:2 --run-name <name> --config configs/maru/smoke-gptoss-stock.yaml
+#   H100:4  MARU_GPU_ARCH=hopper modal run modal_app/gpu.py::train --gpu H100:4 --run-name <name> \
+#             --config configs/maru/smoke-gptoss-stock.yaml \
+#             --overrides "--attn_implementation=eager --fsdp_reshard_after_forward=true --gradient_accumulation_steps=4"
+
+# --- Model ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16   # bf16 experts: the weight sync pushes bf16, MXFP4 would drop them
+attn_implementation: flash_attention_4          # carries the live sinks; Hopper has no FA4: --attn_implementation=eager
+reset_sinks: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja  # the server renders with the same file
+force_chat_template: true
+
+# --- Parallelism: pure data-parallel on the trainer GPUs ---
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false  # ZeRO-2; true (ZeRO-3) on 80 GB parts
+
+# --- LoRA (r=64, attention + MoE experts; embeddings and head fully trained) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_up_proj, down_proj]
+lora_modules_to_save: [embed_tokens, lm_head]
+merge_expert_lora_on_save: true
+
+# --- Environment ---
+environment_type: native_math
+max_turns: 4
+environment_kwargs:
+  reasoning_effort: low
+  no_tool_use_penalty: 0.2   # spreads the rewards of a group that answers without a tool
+
+rewards:
+  - source: environment
+
+# --- Rollouts: one vLLM server on localhost:8000 ---
+rollout_actor_budget: 8
+rollout_connection_timeout: 300.0
+request_timeout: 300.0
+max_retries: 1
+episode_timeout: 900
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_stop_tokens: ["<|call|>"]
+rollout_max_tokens: 4096
+rollout_max_answer_tokens: 1024      # the engine cuts the reasoning at 3,072 tokens a turn
+rollout_max_episode_tokens: 8192
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"
+max_train_row_tokens: 8192           # bounds eager attention's score matrix on Hopper
+enable_prefetch: false               # one server: roll out, then train on-policy
+
+# --- Dataset: GSM8K with bare numeric answers ---
+dataset:
+- MU-NLPC/Calc-gsm8k@train
+dataset_ratio: 0.02
+prompt_field: question
+answer_field: result
+max_prompt_length: null
+
+# --- GRPO objective ---
+num_generations: 4
+use_chunked_grpo_logprobs: true  # required for gpt-oss (~201k vocab)
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: batch
+scale_rewards_std_floor: 0.2
+drop_degenerate_groups: true
+mask_truncated_completions: false
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16  # 1 trainer rank x 16 = 4 prompts x 4 generations; 3 ranks take 4 each
+max_steps: 3
+learning_rate: 3.0e-06
+lr_scheduler_type: constant
+warmup_steps: 0
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+# --- Output ---
+output_dir: checkpoints/maru-smoke-gptoss-stock  # modal_app/gpu.py sets /runs/<run-name>
+eval_strategy: "no"
+save_steps: 3
+logging_steps: 1
+logging_first_step: true
+log_completions: true
+num_completions_to_print: 2
+log_phase_times: true
+report_to: none
