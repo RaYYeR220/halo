@@ -598,18 +598,22 @@ def train(
     server_extra: str = "",
     gpu_memory_utilization: float = 0.85,
     cpu: float = 8.0,
+    spawn: bool = False,
 ):
     """``--servers N`` starts N vLLM servers on ports 8000..; a config without rollout_server_configs runs as a copy
     that lists them (``<run>/log/config.yaml``), one that has the list must name each server.
     ``--server-extra`` appends flags to every server, which gets --enable-return-routed-experts on its own when the
     config sets routing_replay: rollout. ``--pre`` runs in /workspace while the servers load, before torchrun.
-    ``--cpu`` is the container's CPU request: the environment's tool runs and Ray's actors share it."""
+    ``--cpu`` is the container's CPU request: the environment's tool runs and Ray's actors share it.
+    ``--spawn`` (with ``modal run --detach``) starts the job and returns at once: a ``.remote()`` call is
+    cancelled a few minutes after its client goes away, a spawned call runs to its end. Follow it with
+    ``modal app logs <app id>``; its summary lands in ``/runs/<run>/log``."""
     entry = _entry(script, module)
     if not (CHECKOUT / config).is_file():
         raise SystemExit(f"{config} is not a file of this checkout")
     timeout_s = timeout_min * 60
-    summary = train_job.with_options(gpu=gpu, timeout=timeout_s, cpu=cpu).remote(
-        gpu_count=_gpu_count(gpu),
+    job = train_job.with_options(gpu=gpu, timeout=timeout_s, cpu=cpu)
+    kwargs = dict(
         entry=entry,
         config=config,
         overrides=overrides,
@@ -621,6 +625,11 @@ def train(
         server_extra=server_extra,
         gpu_memory_utilization=gpu_memory_utilization,
     )
+    if spawn:
+        call = job.spawn(gpu_count=_gpu_count(gpu), **kwargs)
+        _say(f"spawned {run_name}: function call {call.object_id}")
+        return
+    summary = job.remote(gpu_count=_gpu_count(gpu), **kwargs)
     _say(summary.pop("console_tail"))
     _say(json.dumps(summary, indent=2))
     if summary["end"] != "trainer exited 0":
