@@ -6,12 +6,15 @@
 #   bash maru/eval.sh <model_path_or_hub_id> <out_dir> [seed]
 #
 # The model is a Hub id or a full (merged) checkpoint directory. Runs on one GPU where Halo's Python and Halo's vLLM
-# build (its gpt-oss parser plugins under /opt) are both installed. The model's code runs through maru's LocalRunner
-# with no network, as nobody: run this as root in a container (Halo's image), or set MARU_ALLOW_LOCAL_RUN=1 yourself
-# to run that code as your own user. Settings, all optional:
+# build (its gpt-oss parser plugins under /opt) are both installed, or with MARU_EVAL_BASE_URL in Halo's image beside a
+# server of Halo's vLLM image (maru/serve_vllm_container.sh; maru/README.md). The model's code runs through maru's
+# LocalRunner with no network, as nobody: run this as root in a container (Halo's image), or set
+# MARU_ALLOW_LOCAL_RUN=1 yourself to run that code as your own user. Settings, all optional:
 #   MARU_TASKS_REPO, MARU_TASKS_REVISION  the Maru task set on the Hub (default Rayyer220/maru-tasks at main)
 #   MARU_VLLM                             the vllm executable (default: vllm on PATH)
 #   MARU_EVAL_PORT                        the server's port (default 8000)
+#   MARU_EVAL_BASE_URL                    a server already up, e.g. http://localhost:8000/v1: none is started
+#   MARU_EVAL_SERVED_MODEL                the name the server serves the model as (default maru-eval)
 #   MARU_EVAL_LIMIT                       rows scored per set, 0 = all (default 0)
 #   MARU_EVAL_WORKERS                     episodes in flight (default 64)
 #   MARU_EVAL_SPLITS                      the splits scored, space-separated (default: heldout and the three ILCB ones)
@@ -55,7 +58,7 @@ wait_healthy "$OUT/vllm.log"
 for split in "${SPLITS[@]}"; do
   for variant in "${VARIANTS[@]}"; do
     python -m maru.eval --training_config "$CONFIG" --dataset "$OUT/data/${split}__${variant}.jsonl" \
-      --base_url "http://localhost:$PORT/v1" --model "$SERVED" --seed "$SEED" \
+      --base_url "$BASE_URL" --model "$SERVED" --seed "$SEED" \
       --num_examples "${MARU_EVAL_LIMIT:-0}" --max_workers "${MARU_EVAL_WORKERS:-64}" \
       --save_reasoning --save_trajectories "$OUT/trajectories/${split}__${variant}.jsonl"
   done
