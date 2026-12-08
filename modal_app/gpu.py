@@ -9,6 +9,7 @@
     MARU_GPU_ARCH=hopper modal run modal_app/gpu.py::train --gpu H100:4 --run-name smoke-h100 \
         --config configs/maru/smoke-gptoss-stock.yaml --overrides "--attn_implementation=eager ..."
     modal run modal_app/gpu.py::app.eval --model /runs/arm-w-2/checkpoint-50 --name arm-w-2-s0 --limit 20
+    modal run modal_app/gpu.py::general --model /runs/arm-w-2/checkpoint-50 --name arm-w-2-general
 
 The image is Halo's trainer image with the Python environment of Halo's vLLM image under /opt/vllm-env (its patches,
 NCCL shim and gpt-oss parser plugins included), run through /usr/local/bin/vllm and vllm-serve; this checkout is
@@ -537,13 +538,14 @@ def train_job(
     return summary
 
 
-@app.function(**GPU_FUNCTION)
-def eval_job(model: str, name: str, seed: int, settings: dict[str, str], timeout_s: int) -> dict:
-    """``bash maru/eval.sh <model> /runs/eval/<name> <seed>`` with ``settings`` (its MARU_EVAL_* variables) in the
-    environment; stopped before the deadline, the volume committed either way. Returns the run's summary and its
-    results.json, when written."""
+def _scoring_run(
+    script: str, kind: str, results: str, model: str, name: str, seed: int, settings: dict[str, str], timeout_s: int
+) -> dict:
+    """``bash <script> <model> /runs/<kind>/<name> <seed>`` with ``settings`` in the environment, its output in
+    ``<kind>.log``; stopped before the deadline, the volume committed either way. Returns the run's summary and its
+    ``results`` file, when written."""
     started = time.monotonic()
-    out_dir = Path(RUNS, "eval", name)
+    out_dir = Path(RUNS, kind, name)
     if out_dir.exists() and any(out_dir.iterdir()):
         raise FileExistsError(f"{out_dir} is not empty on the volume; pick a new --name")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -553,10 +555,10 @@ def eval_job(model: str, name: str, seed: int, settings: dict[str, str], timeout
     summary: dict = {"name": name, "model": model, "seed": seed, "settings": settings}
     proc = pump = None
     try:
-        command = ["bash", "maru/eval.sh", model, str(out_dir), str(seed)]
-        proc, pump = _start(command, {**os.environ, **settings}, out_dir / "eval.log")
+        command = ["bash", script, model, str(out_dir), str(seed)]
+        proc, pump = _start(command, {**os.environ, **settings}, out_dir / f"{kind}.log")
         try:
-            summary["end"] = f"eval.sh exited {proc.wait(timeout=max(timeout_s - STOP_MARGIN_S, 60))}"
+            summary["end"] = f"{Path(script).name} exited {proc.wait(timeout=max(timeout_s - STOP_MARGIN_S, 60))}"
         except subprocess.TimeoutExpired:
             summary["end"] = "timeout"
     finally:
@@ -568,9 +570,23 @@ def eval_job(model: str, name: str, seed: int, settings: dict[str, str], timeout
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         _say(json.dumps(summary, indent=2))
         runs_volume.commit()
-    results = out_dir / "results.json"
-    summary["results"] = json.loads(results.read_text(encoding="utf-8")) if results.exists() else None
+    path = out_dir / results
+    summary["results"] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
     return summary
+
+
+@app.function(**GPU_FUNCTION)
+def eval_job(model: str, name: str, seed: int, settings: dict[str, str], timeout_s: int) -> dict:
+    """``bash maru/eval.sh <model> /runs/eval/<name> <seed>`` with ``settings`` (its MARU_EVAL_* variables); the
+    summary carries its results.json."""
+    return _scoring_run("maru/eval.sh", "eval", "results.json", model, name, seed, settings, timeout_s)
+
+
+@app.function(**GPU_FUNCTION)
+def general_job(model: str, name: str, seed: int, settings: dict[str, str], timeout_s: int) -> dict:
+    """``bash maru/general_check.sh <model> /runs/general/<name> <seed>`` with ``settings`` (its MARU_GENERAL_*
+    variables); the summary carries its general.json."""
+    return _scoring_run("maru/general_check.sh", "general", "general.json", model, name, seed, settings, timeout_s)
 
 
 @app.function(volumes={RUNS: runs_volume}, cpu=4.0, memory=8192, timeout=3600)
@@ -706,4 +722,32 @@ def eval_model(
     summary = job.remote(model, name, seed, _eval_settings(splits, variants, limit, workers), timeout_s)
     _say(json.dumps(summary, indent=2))
     if summary["end"] != "eval.sh exited 0":
+        raise SystemExit(1)
+
+
+def _general_settings(limit: int, workers: int) -> dict[str, str]:
+    """maru/general_check.sh's MARU_GENERAL_* variables."""
+    return {"MARU_GENERAL_LIMIT": str(limit), "MARU_GENERAL_WORKERS": str(workers)}
+
+
+@app.local_entrypoint()
+def general(
+    model: str,
+    name: str,
+    seed: int = 0,
+    limit: int = 0,
+    workers: int = 128,
+    gpu: str = "B200",
+    cpu: float = 8.0,
+    timeout_min: int = 45,
+):
+    """``maru/general_check.sh`` (GSM8K, MMLU, IFEval, BFCL simple) on one GPU, written to ``/runs/general/<name>``,
+    with this client attached throughout; ``modal_app/launch.py general`` runs it on the deployed app instead.
+    ``--model`` is a Hub id or a merged checkpoint on the volume, ``--limit`` keeps each set's first items."""
+    _gpu_count(gpu)
+    timeout_s = timeout_min * 60
+    job = general_job.with_options(gpu=gpu, timeout=timeout_s, cpu=cpu)
+    summary = job.remote(model, name, seed, _general_settings(limit, workers), timeout_s)
+    _say(json.dumps(summary, indent=2))
+    if summary["end"] != "general_check.sh exited 0":
         raise SystemExit(1)
