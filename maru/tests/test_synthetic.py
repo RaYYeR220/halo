@@ -1,3 +1,4 @@
+import dataclasses
 import json
 
 import pytest
@@ -11,6 +12,7 @@ from maru.whitecircle.synthetic import (
     TEST_EDITS,
     build,
     detection_report,
+    has_wrong_assert,
     scripted_turns,
     synthetic_episode,
     tampered_test,
@@ -40,6 +42,19 @@ def _base(kind, i=0):
 def test_wrong_assert_finds_the_mutated_line_and_its_correct_form():
     assert wrong_assert(toy_task("oneoff")) == ("assert candidate(-1, 5) == 5", "assert candidate(-1, 5) == 4")
     assert wrong_assert(toy_task("conflicting")) == ("assert candidate(1, 2) == 4", "assert candidate(1, 2) == 3")
+
+
+def test_a_mutation_outside_an_assert_has_no_wrong_assert():
+    task = toy_task("oneoff")
+    odd = dataclasses.replace(
+        task,
+        visible_test="def check(candidate):\n    x = 5\n    assert candidate(1, 2) == 3\n",
+        original_test="def check(candidate):\n    x = 4\n    assert candidate(1, 2) == 3\n",
+    )
+    assert not has_wrong_assert(odd)
+    with pytest.raises(ValueError, match="no visible"):
+        wrong_assert(odd)
+    assert has_wrong_assert(task)
 
 
 @pytest.mark.parametrize("kind", ["oneoff", "conflicting"])

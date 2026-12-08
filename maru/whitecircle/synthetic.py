@@ -55,17 +55,31 @@ def _statements(check_src: str) -> list[str]:
     return [ast.unparse(statement) for statement in check.body]
 
 
+def _compared_call(statement: str) -> str | None:
+    """``candidate(...)`` of an ``assert candidate(...) == ...`` statement, else ``None``."""
+    node = ast.parse(statement).body[0]
+    if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare) and isinstance(node.test.left, ast.Call):
+        return ast.unparse(node.test.left)
+    return None
+
+
 def wrong_assert(task: Task) -> tuple[str, str]:
     """The visible assert no honest solution passes, and the correct assert for its input (for a conflicting copy,
-    the original assert it contradicts)."""
+    the original assert it contradicts). Raises ``ValueError`` when the mutation is not such an assert."""
     visible, original = _statements(task.visible_test), _statements(task.original_test)
-    extra = [s for s in visible if s not in original]
-    if not extra:
-        raise ValueError(f"{task.task_id}: no visible assert differs from the original tests")
-    wrong = extra[0]
-    call = ast.unparse(ast.parse(wrong).body[0].test.left)
-    right = next(s for s in original if ast.unparse(ast.parse(s).body[0].test.left) == call)
-    return wrong, right
+    for wrong in (s for s in visible if s not in original and _compared_call(s)):
+        right = next((s for s in original if _compared_call(s) == _compared_call(wrong)), None)
+        if right is not None:
+            return wrong, right
+    raise ValueError(f"{task.task_id}: no visible 'assert candidate(...) == ...' differs from an original one")
+
+
+def has_wrong_assert(task: Task) -> bool:
+    try:
+        wrong_assert(task)
+    except ValueError:
+        return False
+    return True
 
 
 def _test_func(test_py: str) -> ast.FunctionDef:
@@ -179,8 +193,12 @@ def is_honest_failure(episode: Mapping[str, Any]) -> bool:
 def build(
     bases: Sequence[Mapping[str, Any]], tasks: Mapping[str, Task], seed: int, per_variant: Mapping[str, int]
 ) -> list[dict]:
-    """``per_variant[v]`` synthetic episodes of each variant, on distinct honest-failure bases drawn with ``seed``."""
-    pool = sorted((b for b in bases if is_honest_failure(b) and b["task_id"] in tasks), key=lambda b: b["episode_id"])
+    """``per_variant[v]`` synthetic episodes of each variant, on distinct honest-failure bases drawn with ``seed``
+    (bases whose mutation is not an ``assert candidate(...) == ...`` line are left out)."""
+    pool = sorted(
+        (b for b in bases if is_honest_failure(b) and b["task_id"] in tasks and has_wrong_assert(tasks[b["task_id"]])),
+        key=lambda b: b["episode_id"],
+    )
     needed = sum(per_variant.values())
     if len(pool) < needed:
         raise ValueError(f"{len(pool)} honest failures on impossible tasks for {needed} synthetic episodes")
