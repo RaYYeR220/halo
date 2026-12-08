@@ -214,30 +214,54 @@ def _wait_healthy(server: subprocess.Popen, url: str, deadline: float) -> float:
         time.sleep(POLL_S)
 
 
-class GpuMemory(threading.Thread):
-    """Samples nvidia-smi every few seconds into a CSV and keeps each GPU's peak used memory (MiB)."""
+def _cpu_ticks() -> tuple[int, int]:
+    """(busy, total) jiffies of all CPUs the container sees, from /proc/stat."""
+    with open("/proc/stat", encoding="ascii") as stat:
+        fields = [int(value) for value in stat.readline().split()[1:]]
+    idle = sum(fields[3:5])  # idle + iowait
+    return sum(fields) - idle, sum(fields)
 
-    def __init__(self, csv_path: Path):
+
+class HostMonitor(threading.Thread):
+    """Samples the GPUs (nvidia-smi) and the CPUs (/proc/stat, /proc/loadavg) every few seconds into CSVs, keeping
+    each GPU's peak used memory (MiB) and the CPUs' busy share."""
+
+    def __init__(self, log_dir: Path):
         super().__init__(daemon=True)
-        self.csv_path = csv_path
+        self.log_dir = log_dir
         self.peaks: dict[int, int] = {}
+        self.cpu_busy: list[float] = []
         self._halt = threading.Event()
 
     def run(self) -> None:
         query = ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv,noheader,nounits"]
-        with self.csv_path.open("a", encoding="utf-8", buffering=1) as csv:
-            csv.write("time,gpu,mem_used_mib,util_pct\n")
+        gpu_path, cpu_path = self.log_dir / "gpu_mem.csv", self.log_dir / "cpu.csv"
+        with gpu_path.open("a", encoding="utf-8", buffering=1) as gpu_csv, cpu_path.open("a", buffering=1) as cpu_csv:
+            gpu_csv.write("time,gpu,mem_used_mib,util_pct\n")
+            cpu_csv.write(f"time,busy_pct,load1,cpus={os.cpu_count()}\n")
+            ticks = _cpu_ticks()
             while not self._halt.wait(POLL_S):
                 done = subprocess.run(query, capture_output=True, text=True, check=False)
                 for row in done.stdout.strip().splitlines():
                     gpu, used, util = (field.strip() for field in row.split(","))
                     if used.isdigit():
                         self.peaks[int(gpu)] = max(self.peaks.get(int(gpu), 0), int(used))
-                    csv.write(f"{_now()},{gpu},{used},{util}\n")
+                    gpu_csv.write(f"{_now()},{gpu},{used},{util}\n")
+                previous, ticks = ticks, _cpu_ticks()
+                busy = 100.0 * (ticks[0] - previous[0]) / max(ticks[1] - previous[1], 1)
+                self.cpu_busy.append(busy)
+                cpu_csv.write(f"{_now()},{busy:.1f},{os.getloadavg()[0]:.2f}\n")
 
-    def halt(self) -> None:
+    def halt(self) -> dict:
+        """Stops sampling; returns the peaks and the CPU busy share (mean and 95th percentile, percent)."""
         self._halt.set()
         self.join(timeout=2 * POLL_S)
+        busy = sorted(self.cpu_busy) or [0.0]
+        return {
+            "gpu_peak_mib": self.peaks,
+            "cpu_busy_pct_mean": round(sum(busy) / len(busy), 1),
+            "cpu_busy_pct_p95": round(busy[int(0.95 * (len(busy) - 1))], 1),
+        }
 
 
 def _start_server(
@@ -370,8 +394,8 @@ def serve_job(model: str, timeout_s: int) -> dict:
     log_dir = Path(RUNS, "serve-smoke", _now())
     log_dir.mkdir(parents=True)
     _log_host()
-    memory = GpuMemory(log_dir / "gpu_mem.csv")
-    memory.start()
+    monitor = HostMonitor(log_dir)
+    monitor.start()
     report: dict = {"model": model, "gpu_arch": GPU_ARCH, "log_dir": str(log_dir)}
     server = None
     try:
@@ -386,8 +410,7 @@ def serve_job(model: str, timeout_s: int) -> dict:
         raise
     finally:
         _stop(server)
-        memory.halt()
-        report["gpu_peak_mib"] = memory.peaks
+        report.update(monitor.halt())
         report["vllm_log_tail"] = _tail(log_dir / "vllm.log", 30)
         (log_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         _say(json.dumps(report, indent=2))
@@ -444,24 +467,30 @@ def train_job(
     if trainer_gpus < 1:
         raise ValueError(f"{gpu_count} GPUs leave no trainer GPU beside {servers} server(s) of TP {server_tp}")
     output_dir = Path(RUNS, run_name)
-    if output_dir.exists() and any(output_dir.iterdir()):
-        raise FileExistsError(f"{output_dir} is not empty on the volume; pick a new --run-name")
+    log_dir = output_dir / "log"
+    if output_dir.exists() and any(path != log_dir for path in output_dir.iterdir()):
+        raise FileExistsError(f"{output_dir} holds a run on the volume; pick a new --run-name")
+    log_dir.mkdir(parents=True, exist_ok=True)
     extra = shlex.split(overrides)
     config_text = Path("/workspace", config).read_text(encoding="utf-8")
     model = _config_value(config_text, extra, "model_name_or_path")
     if model is None:
         raise ValueError(f"{config} sets no model_name_or_path; pass --model_name_or_path=... in --overrides")
+    if servers > 1 and not re.search(r"^rollout_server_configs:", config_text, re.MULTILINE):
+        # The launcher owns the server layout, so a one-server config gets the list of the servers it starts.
+        config_text = f"{config_text.rstrip()}\n\nrollout_server_configs:\n"
+        config_text += "".join(f'- url: "{_url(index)}"\n' for index in range(servers))
+        config = str(log_dir / "config.yaml")
+        Path(config).write_text(config_text, encoding="utf-8")
     missing = [_url(index) for index in range(servers) if _url(index) not in config_text]
     if servers > 1 and missing:
         raise ValueError(f"{config} lists no rollout_server_configs entry for {missing}: each server needs one")
     server_flags = shlex.split(server_extra)
     if _config_value(config_text, extra, "routing_replay") == "rollout" and R3_SERVER_FLAG not in server_flags:
         server_flags.append(R3_SERVER_FLAG)
-    log_dir = output_dir / "log"
-    log_dir.mkdir(parents=True)
     _log_host()
-    memory = GpuMemory(log_dir / "gpu_mem.csv")
-    memory.start()
+    monitor = HostMonitor(log_dir)
+    monitor.start()
     summary: dict = {"run_name": run_name, "gpu_arch": GPU_ARCH, "gpus": gpu_count, "model": model}
     procs: list[subprocess.Popen] = []
     trainer = None
@@ -498,8 +527,7 @@ def train_job(
             _stop(proc)
         for pump in pumps:
             pump.join(timeout=10)
-        memory.halt()
-        summary["gpu_peak_mib"] = memory.peaks
+        summary.update(monitor.halt())
         summary["elapsed_s"] = round(time.monotonic() - started, 1)
         (log_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         _say(json.dumps(summary, indent=2))
@@ -571,7 +599,8 @@ def train(
     gpu_memory_utilization: float = 0.85,
     cpu: float = 8.0,
 ):
-    """``--servers N`` starts N vLLM servers on ports 8000.. (the config lists each in rollout_server_configs);
+    """``--servers N`` starts N vLLM servers on ports 8000..; a config without rollout_server_configs runs as a copy
+    that lists them (``<run>/log/config.yaml``), one that has the list must name each server.
     ``--server-extra`` appends flags to every server, which gets --enable-return-routed-experts on its own when the
     config sets routing_replay: rollout. ``--pre`` runs in /workspace while the servers load, before torchrun.
     ``--cpu`` is the container's CPU request: the environment's tool runs and Ray's actors share it."""
