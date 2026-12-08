@@ -1,9 +1,0 @@
-#!/bin/bash
-# `vllm serve` from /opt/vllm-env, the Python environment of Halo's vLLM 0.32.0 image, with that image's settings:
-# its runtime patches and NCCL pickle shim on the path, its pinned NCCL, Model Runner V2, no tool-call grammar and the
-# weight-transfer routes on. The trainer's /workspace stays off the path (PYTHONSAFEPATH drops the working directory).
-export PYTHONPATH=/opt/vllm_patches:/opt/nccl_compat PYTHONSAFEPATH=1
-export VLLM_NCCL_SO_PATH=/opt/vllm-env/lib/python3.12/site-packages/nvidia/nccl/lib/libnccl.so.2
-export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENFORCE_STRICT_TOOL_CALLING=0 VLLM_SERVER_DEV_MODE=1
-unset CUDA_DEVICE_MAX_CONNECTIONS
-exec /opt/vllm-env/bin/python -m vllm.entrypoints.cli.main serve "$@"

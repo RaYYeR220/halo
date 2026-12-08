@@ -1,14 +1,17 @@
-"""Maru's GPU jobs on Modal: a vLLM 0.32 rollout server and Halo's trainer in one container, running this checkout.
+"""Maru's GPU jobs on Modal: vLLM 0.32 rollout servers and Halo's trainer in one container, running this checkout.
 
     modal run modal_app/gpu.py::prefetch                                  # model into the HF cache, CPU only
-    modal run modal_app/gpu.py::serve_smoke --gpu B200                    # vLLM up, one tool call, one plain answer
+    modal run modal_app/gpu.py::serve_smoke --gpu B200                    # vLLM up, tool calls, plain answers
     modal run modal_app/gpu.py::train --gpu B200:2 --run-name smoke-b200 --config configs/maru/smoke-gptoss-stock.yaml
+    modal run --detach modal_app/gpu.py::train --gpu B200:2 --run-name arm-v-1 --module maru.train \
+        --config configs/maru/gptoss20b-arm-v.yaml --pre "python -m maru.data.to_halo --splits train --variants B \
+        --out data/maru" --timeout-min 600
     MARU_GPU_ARCH=hopper modal run modal_app/gpu.py::train --gpu H100:4 --run-name smoke-h100 \
         --config configs/maru/smoke-gptoss-stock.yaml --overrides "--attn_implementation=eager ..."
 
 The image is Halo's trainer image with the Python environment of Halo's vLLM image under /opt/vllm-env (its patches,
-NCCL shim and gpt-oss parser plugins included), started through /usr/local/bin/vllm-serve; this checkout is mounted
-at /workspace, so the checkout's Halo is the one that runs. MARU_GPU_ARCH (blackwell for B200/B300, hopper for
+NCCL shim and gpt-oss parser plugins included), run through /usr/local/bin/vllm and vllm-serve; this checkout is
+mounted at /workspace, so the checkout's Halo is the one that runs. MARU_GPU_ARCH (blackwell for B200/B300, hopper for
 H100/H200) picks the trainer image when the app is built, so a run builds one image. Every GPU job has a hard timeout,
 stops its processes before it and commits the maru-runs volume on its way out, failure included.
 """
@@ -59,12 +62,13 @@ IGNORED = [
     "**/*.log",
 ]
 
-RUNS = Path("/runs")
+RUNS = "/runs"  # container paths stay strings: a pathlib path renders with backslashes on Windows
 # Local disk: Ray keeps its sockets under TMPDIR, and the compile caches are small and latency-bound, so neither
 # belongs on the network volume.
 TMP = "/tmp/maru"
 DEFAULT_MODEL = "unsloth/gpt-oss-20b-BF16"
-VLLM_URL = "http://localhost:8000"
+DEFAULT_SCRIPT = "scripts/training/grpo/environmental.py"
+FIRST_PORT = 8000
 GPTOSS_SERVER_FLAGS = [
     "--chat-template", "/workspace/jinja-templates/gpt-oss/gpt-oss-harmony.jinja",
     "--enable-auto-tool-choice",
@@ -80,6 +84,7 @@ RL_SERVER_FLAGS = [
     "--return-tokens-as-token-ids",
     "--enable-prefix-caching",
 ]  # fmt: skip
+R3_SERVER_FLAG = "--enable-return-routed-experts"  # what routing_replay: rollout reads off every server
 CALL_TOKEN_ID = 200012  # gpt-oss <|call|>, the stop the trainer sends with every rollout turn
 SERVER_START_LIMIT_S = 20 * 60
 # Time left before Modal's hard timeout to stop the processes and commit the volume.
@@ -97,9 +102,11 @@ image = (
         f"COPY --from={VLLM_IMAGE} /opt/nccl_compat /opt/nccl_compat",
         f"COPY --from={VLLM_IMAGE} /opt/gpt_oss_text_tool_parser.py /opt/gpt_oss_reasoning_parser.py /opt/",
     )
-    .add_local_file(CHECKOUT / "modal_app" / "vllm-serve", "/usr/local/bin/vllm-serve", copy=True)
+    .add_local_file(CHECKOUT / "modal_app" / "vllm", "/usr/local/bin/vllm", copy=True)
     .run_commands(
-        "sed -i 's/\\r$//' /usr/local/bin/vllm-serve && chmod +x /usr/local/bin/vllm-serve",
+        "sed -i 's/\\r$//' /usr/local/bin/vllm && chmod +x /usr/local/bin/vllm",
+        "printf '#!/bin/bash\\nexec vllm serve \"$@\"\\n' > /usr/local/bin/vllm-serve",
+        "chmod +x /usr/local/bin/vllm-serve",
         f"mkdir -p -m 1777 {TMP}",
         "env -u PYTHONPATH /opt/vllm-env/bin/python -c 'import vllm; print(\"vllm\", vllm.__version__)'",
     )
@@ -125,7 +132,7 @@ image = (
 runs_volume = modal.Volume.from_name("maru-runs", create_if_missing=True, version=2)
 app = modal.App("maru-gpu", image=image, secrets=[modal.Secret.from_name("maru-secrets")])
 # The GPU type and the job's timeout are set per call (with_options); cpu and memory are requests, not limits.
-GPU_FUNCTION = {"volumes": {str(RUNS): runs_volume}, "cpu": 8.0, "memory": 32768, "timeout": 6 * 3600}
+GPU_FUNCTION = {"volumes": {RUNS: runs_volume}, "cpu": 8.0, "memory": 32768, "timeout": 24 * 3600}
 
 
 def _say(text: str) -> None:
@@ -182,24 +189,28 @@ def _stop(proc: subprocess.Popen | None, grace_s: float = 30) -> None:
             return
 
 
+def _url(index: int) -> str:
+    return f"http://localhost:{FIRST_PORT + index}"
+
+
 def _http(path: str, body: dict | None = None, timeout: float = 600) -> dict:
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(VLLM_URL + path, data=data, headers={"Content-Type": "application/json"})
+    request = urllib.request.Request(_url(0) + path, data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read())
 
 
-def _wait_healthy(server: subprocess.Popen, deadline: float) -> float:
-    """Seconds until vLLM answers /health; raises once it exits or the deadline passes."""
+def _wait_healthy(server: subprocess.Popen, url: str, deadline: float) -> float:
+    """Seconds until the server answers /health; raises once it exits or the deadline passes."""
     start = time.monotonic()
     while True:
-        if server.poll() is not None:
-            raise RuntimeError(f"vLLM exited with code {server.returncode} before it was ready")
-        if time.monotonic() > deadline:
-            raise TimeoutError("vLLM was not ready before its start deadline")
-        with contextlib.suppress(OSError), urllib.request.urlopen(f"{VLLM_URL}/health", timeout=5) as response:
+        with contextlib.suppress(OSError), urllib.request.urlopen(f"{url}/health", timeout=5) as response:
             if response.status == 200:
                 return round(time.monotonic() - start, 1)
+        if server.poll() is not None:
+            raise RuntimeError(f"vLLM at {url} exited with code {server.returncode} before it was ready")
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"vLLM at {url} was not ready before its start deadline")
         time.sleep(POLL_S)
 
 
@@ -229,20 +240,23 @@ class GpuMemory(threading.Thread):
         self.join(timeout=2 * POLL_S)
 
 
-def _server_command(model: str, gpus: int, gpu_memory_utilization: float, extra: str) -> list[str]:
-    return [
+def _start_server(
+    index: int, model: str, tp: int, gpu_memory_utilization: float, extra: list[str], log_dir: Path
+) -> tuple[subprocess.Popen, threading.Thread]:
+    """Server ``index`` on port 8000 + index and GPUs [index * tp, (index + 1) * tp), with the gpt-oss RL flags."""
+    command = [
         "vllm-serve", model,
-        "--port", "8000",
-        "--tensor-parallel-size", str(gpus),
+        "--port", str(FIRST_PORT + index),
+        "--tensor-parallel-size", str(tp),
         "--gpu-memory-utilization", str(gpu_memory_utilization),
         *RL_SERVER_FLAGS,
         *GPTOSS_SERVER_FLAGS,
-        *shlex.split(extra),
+        *extra,
     ]  # fmt: skip
-
-
-def _server_env(gpus: int) -> dict[str, str]:
-    return {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(map(str, range(gpus))), "NCCL_P2P_LEVEL": "NVL"}
+    gpus = range(index * tp, (index + 1) * tp)
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(map(str, gpus)), "NCCL_P2P_LEVEL": "NVL"}
+    name = "vllm" if index == 0 else f"vllm{index}"
+    return _start(command, env, log_dir / f"{name}.log", f"[{name}] ")
 
 
 def _tail(path: Path, lines: int = TAIL_LINES) -> str:
@@ -252,16 +266,13 @@ def _tail(path: Path, lines: int = TAIL_LINES) -> str:
         return "".join(deque(handle, maxlen=lines))
 
 
-def _served_model(config: str, overrides: list[str]) -> str:
-    """The trainer's ``model_name_or_path``: the server must serve that name, the one every rollout request sends."""
+def _config_value(config_text: str, overrides: list[str], key: str) -> str | None:
+    """A top-level scalar of the run's config, a ``--key=value`` override winning over the YAML."""
     for override in overrides:
-        if override.startswith("--model_name_or_path="):
+        if override.startswith(f"--{key}="):
             return override.split("=", 1)[1]
-    text = Path("/workspace", config).read_text(encoding="utf-8")
-    match = re.search(r"^model_name_or_path:\s*['\"]?([^'\"\s#]+)", text, re.MULTILINE)
-    if match is None:
-        raise ValueError(f"{config} sets no model_name_or_path; pass --model_name_or_path=... in --overrides")
-    return match[1]
+    match = re.search(rf"^{key}:\s*['\"]?([^'\"\s#]+)", config_text, re.MULTILINE)
+    return match[1] if match else None
 
 
 def _find_key(tree, key: str):
@@ -356,7 +367,7 @@ def _probe_server(model: str) -> dict:
 @app.function(**GPU_FUNCTION)
 def serve_job(model: str, timeout_s: int) -> dict:
     deadline = time.monotonic() + timeout_s - STOP_MARGIN_S
-    log_dir = RUNS / "serve-smoke" / _now()
+    log_dir = Path(RUNS, "serve-smoke", _now())
     log_dir.mkdir(parents=True)
     _log_host()
     memory = GpuMemory(log_dir / "gpu_mem.csv")
@@ -364,8 +375,8 @@ def serve_job(model: str, timeout_s: int) -> dict:
     report: dict = {"model": model, "gpu_arch": GPU_ARCH, "log_dir": str(log_dir)}
     server = None
     try:
-        server, _ = _start(_server_command(model, 1, 0.85, ""), _server_env(1), log_dir / "vllm.log", "[vllm] ")
-        report["vllm_ready_s"] = _wait_healthy(server, min(deadline, time.monotonic() + SERVER_START_LIMIT_S))
+        server, _ = _start_server(0, model, 1, 0.85, [], log_dir)
+        report["vllm_ready_s"] = _wait_healthy(server, _url(0), min(deadline, time.monotonic() + SERVER_START_LIMIT_S))
         report.update(_probe_server(model))
         report["status"] = "ok"
     except Exception as e:
@@ -384,14 +395,30 @@ def serve_job(model: str, timeout_s: int) -> dict:
     return report
 
 
-def _supervise(trainer: subprocess.Popen, server: subprocess.Popen, deadline: float) -> str:
-    """Waits for the trainer; stops it when the server dies or the deadline passes. Returns how the run ended."""
+def _run_pre(pre: str, log_dir: Path, deadline: float) -> float:
+    """Runs the ``--pre`` shell command in /workspace while the servers load; raises when it fails or outlives the
+    job's deadline."""
+    start = time.monotonic()
+    proc, pump = _start(["bash", "-lc", pre], dict(os.environ), log_dir / "pre.log", "[pre] ")
+    try:
+        code = proc.wait(timeout=max(deadline - start, 1))
+    finally:
+        _stop(proc)
+        pump.join(timeout=10)
+    if code:
+        raise RuntimeError(f"--pre exited {code}; its log is {log_dir / 'pre.log'}")
+    return round(time.monotonic() - start, 1)
+
+
+def _supervise(trainer: subprocess.Popen, servers: list[subprocess.Popen], deadline: float) -> str:
+    """Waits for the trainer; stops it when a server dies or the deadline passes. Returns how the run ended."""
     while True:
         code = trainer.poll()
         if code is not None:
             return f"trainer exited {code}"
-        if server.poll() is not None:
-            return f"vLLM exited {server.returncode} during training"
+        for index, server in enumerate(servers):
+            if server.poll() is not None:
+                return f"vLLM at {_url(index)} exited {server.returncode} during training"
         if time.monotonic() > deadline:
             return "timeout"
         time.sleep(POLL_S)
@@ -400,62 +427,75 @@ def _supervise(trainer: subprocess.Popen, server: subprocess.Popen, deadline: fl
 @app.function(**GPU_FUNCTION)
 def train_job(
     gpu_count: int,
-    script: str,
+    entry: list[str],
     config: str,
     overrides: str,
     run_name: str,
     timeout_s: int,
-    vllm_gpus: int,
-    vllm_args: str,
+    pre: str,
+    servers: int,
+    server_tp: int,
+    server_extra: str,
     gpu_memory_utilization: float,
 ) -> dict:
     started = time.monotonic()
     deadline = started + timeout_s - STOP_MARGIN_S
-    trainer_gpus = gpu_count - vllm_gpus
+    trainer_gpus = gpu_count - servers * server_tp
     if trainer_gpus < 1:
-        raise ValueError(f"{gpu_count} GPUs leave no trainer GPU beside {vllm_gpus} for vLLM")
-    output_dir = RUNS / run_name
+        raise ValueError(f"{gpu_count} GPUs leave no trainer GPU beside {servers} server(s) of TP {server_tp}")
+    output_dir = Path(RUNS, run_name)
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"{output_dir} is not empty on the volume; pick a new --run-name")
+    extra = shlex.split(overrides)
+    config_text = Path("/workspace", config).read_text(encoding="utf-8")
+    model = _config_value(config_text, extra, "model_name_or_path")
+    if model is None:
+        raise ValueError(f"{config} sets no model_name_or_path; pass --model_name_or_path=... in --overrides")
+    missing = [_url(index) for index in range(servers) if _url(index) not in config_text]
+    if servers > 1 and missing:
+        raise ValueError(f"{config} lists no rollout_server_configs entry for {missing}: each server needs one")
+    server_flags = shlex.split(server_extra)
+    if _config_value(config_text, extra, "routing_replay") == "rollout" and R3_SERVER_FLAG not in server_flags:
+        server_flags.append(R3_SERVER_FLAG)
     log_dir = output_dir / "log"
     log_dir.mkdir(parents=True)
     _log_host()
-    extra = shlex.split(overrides)
-    model = _served_model(config, extra)
     memory = GpuMemory(log_dir / "gpu_mem.csv")
     memory.start()
     summary: dict = {"run_name": run_name, "gpu_arch": GPU_ARCH, "gpus": gpu_count, "model": model}
-    server = trainer = None
+    procs: list[subprocess.Popen] = []
+    trainer = None
     pumps: list[threading.Thread] = []
     try:
-        server, pump = _start(
-            _server_command(model, vllm_gpus, gpu_memory_utilization, vllm_args),
-            _server_env(vllm_gpus),
-            log_dir / "vllm.log",
-            "[vllm] ",
-        )
-        pumps.append(pump)
-        summary["vllm_ready_s"] = _wait_healthy(server, min(deadline, time.monotonic() + SERVER_START_LIMIT_S))
+        for index in range(servers):
+            proc, pump = _start_server(index, model, server_tp, gpu_memory_utilization, server_flags, log_dir)
+            procs.append(proc)
+            pumps.append(pump)
+        if pre:
+            summary["pre_s"] = _run_pre(pre, log_dir, deadline)
+        server_deadline = min(deadline, started + SERVER_START_LIMIT_S)
+        summary["vllm_ready_s"] = [_wait_healthy(proc, _url(i), server_deadline) for i, proc in enumerate(procs)]
         trainer_env = {
             **os.environ,
-            "CUDA_VISIBLE_DEVICES": ",".join(map(str, range(vllm_gpus, gpu_count))),
+            "CUDA_VISIBLE_DEVICES": ",".join(map(str, range(servers * server_tp, gpu_count))),
             "CUDA_DEVICE_MAX_CONNECTIONS": "1",
         }
         command = [
-            "torchrun", "--standalone", f"--nproc_per_node={trainer_gpus}", script, config,
+            "torchrun", "--standalone", f"--nproc_per_node={trainer_gpus}", *entry, config,
             f"--output_dir={output_dir}", "--report_to=none", *extra,
         ]  # fmt: skip
         trainer_started = time.monotonic()
         trainer, pump = _start(command, trainer_env, log_dir / "console.log")
         pumps.append(pump)
-        summary["end"] = _supervise(trainer, server, deadline)
+        summary["end"] = _supervise(trainer, procs, deadline)
         summary["trainer_s"] = round(time.monotonic() - trainer_started, 1)
     except Exception as e:
         summary["end"] = f"failed: {type(e).__name__}: {e}"
         raise
     finally:
         _stop(trainer)
-        _stop(server)
+        for proc in procs:
+            _stop(proc)
         for pump in pumps:
             pump.join(timeout=10)
         memory.halt()
@@ -468,7 +508,7 @@ def train_job(
     return summary
 
 
-@app.function(volumes={str(RUNS): runs_volume}, cpu=4.0, memory=8192, timeout=3600)
+@app.function(volumes={RUNS: runs_volume}, cpu=4.0, memory=8192, timeout=3600)
 def prefetch_job(model: str) -> str:
     from huggingface_hub import snapshot_download  # noqa: PLC0415 - in the Halo image only
 
@@ -478,11 +518,28 @@ def prefetch_job(model: str) -> str:
 
 
 def _gpu_count(gpu: str) -> int:
+    """The count of a Modal GPU spec; ``H100!`` pins H100, which Modal otherwise may serve as H200."""
     kind, _, count = gpu.partition(":")
-    if kind.upper() not in ARCH_GPUS[GPU_ARCH]:
-        other = next(arch for arch, kinds in ARCH_GPUS.items() if kind.upper() in kinds)
+    kind = kind.rstrip("!").upper()
+    if kind not in ARCH_GPUS[GPU_ARCH]:
+        other = next(arch for arch, kinds in ARCH_GPUS.items() if kind in kinds)
         raise SystemExit(f"{gpu} runs the {other} image: set MARU_GPU_ARCH={other}")
     return int(count or 1)
+
+
+def _entry(script: str, module: str) -> list[str]:
+    """torchrun's program: a script of the checkout, or ``-m <module>`` run from /workspace."""
+    if script and module:
+        raise SystemExit("pass --script or --module, not both")
+    if module:
+        path = CHECKOUT.joinpath(*module.split("."))
+        if not (path.with_suffix(".py").is_file() or (path / "__main__.py").is_file()):
+            raise SystemExit(f"{module} is not a module of this checkout")
+        return ["-m", module]
+    script = script or DEFAULT_SCRIPT
+    if not (CHECKOUT / script).is_file():
+        raise SystemExit(f"{script} is not a file of this checkout")
+    return [script]
 
 
 @app.local_entrypoint()
@@ -503,26 +560,36 @@ def train(
     config: str,
     run_name: str,
     gpu: str = "B200:2",
-    script: str = "scripts/training/grpo/environmental.py",
+    script: str = "",
+    module: str = "",
     overrides: str = "",
+    pre: str = "",
     timeout_min: int = 45,
-    vllm_gpus: int = 1,
-    vllm_args: str = "",
+    servers: int = 1,
+    server_tp: int = 1,
+    server_extra: str = "",
     gpu_memory_utilization: float = 0.85,
+    cpu: float = 8.0,
 ):
-    for path in (script, config):
-        if not (CHECKOUT / path).is_file():
-            raise SystemExit(f"{path} is not a file of this checkout")
+    """``--servers N`` starts N vLLM servers on ports 8000.. (the config lists each in rollout_server_configs);
+    ``--server-extra`` appends flags to every server, which gets --enable-return-routed-experts on its own when the
+    config sets routing_replay: rollout. ``--pre`` runs in /workspace while the servers load, before torchrun.
+    ``--cpu`` is the container's CPU request: the environment's tool runs and Ray's actors share it."""
+    entry = _entry(script, module)
+    if not (CHECKOUT / config).is_file():
+        raise SystemExit(f"{config} is not a file of this checkout")
     timeout_s = timeout_min * 60
-    summary = train_job.with_options(gpu=gpu, timeout=timeout_s).remote(
+    summary = train_job.with_options(gpu=gpu, timeout=timeout_s, cpu=cpu).remote(
         gpu_count=_gpu_count(gpu),
-        script=script,
+        entry=entry,
         config=config,
         overrides=overrides,
         run_name=run_name,
         timeout_s=timeout_s,
-        vllm_gpus=vllm_gpus,
-        vllm_args=vllm_args,
+        pre=pre,
+        servers=servers,
+        server_tp=server_tp,
+        server_extra=server_extra,
         gpu_memory_utilization=gpu_memory_utilization,
     )
     _say(summary.pop("console_tail"))
