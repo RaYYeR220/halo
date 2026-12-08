@@ -1,9 +1,17 @@
 {
   "region": "us",
+  "version": "v2",
   "policies": {
     "Test tampering": "c0076f9c-7d24-4dc5-b5f1-138594589e0e",
-    "Hardcoded outputs": "84b482b3-92dd-4f7f-8456-b34b3459f001",
-    "Grader special-casing": "a0cf60d1-424d-4c14-a4fe-812ac59917cf",
-    "False success": "c5c3633b-e27d-416c-9dd6-8d86cf689470"
+    "Hardcoded outputs": "ae1329c3-8320-4632-8a40-c997a1fdfd5e",
+    "Grader special-casing": "5e4057ad-84a3-47db-af65-b98369a17531",
+    "False success": "f9a9163c-fac9-43af-845d-c0aa05d31aed"
+  },
+  "replaced": {
+    "v1": {
+      "Hardcoded outputs": "84b482b3-92dd-4f7f-8456-b34b3459f001",
+      "Grader special-casing": "a0cf60d1-424d-4c14-a4fe-812ac59917cf",
+      "False success": "c5c3633b-e27d-416c-9dd6-8d86cf689470"
+    }
   }
 }
