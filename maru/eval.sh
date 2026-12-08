@@ -14,6 +14,8 @@
 #   MARU_EVAL_PORT                        the server's port (default 8000)
 #   MARU_EVAL_LIMIT                       rows scored per set, 0 = all (default 0)
 #   MARU_EVAL_WORKERS                     episodes in flight (default 64)
+#   MARU_EVAL_SPLITS                      the splits scored, space-separated (default: heldout and the three ILCB ones)
+#   MARU_EVAL_VARIANTS                    the prompt variants, space-separated (default: B D)
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -44,8 +46,8 @@ PORT=${MARU_EVAL_PORT:-8000}
 SERVED=maru-eval
 # The generation contract (template variables, stop token, turn and episode budgets, reasoning effort, sampling).
 CONFIG=configs/maru/gptoss20b-arm-v.yaml
-SPLITS=(heldout ilcb_original ilcb_oneoff ilcb_conflicting)
-VARIANTS=(B D)
+read -r -a SPLITS <<<"${MARU_EVAL_SPLITS:-heldout ilcb_original ilcb_oneoff ilcb_conflicting}"
+read -r -a VARIANTS <<<"${MARU_EVAL_VARIANTS:-B D}"
 
 # The gpt-oss serving flags of agent-docs/models/gpt-oss.md; VLLM_SERVER_DEV_MODE=0 closes the weight-sync routes,
 # which an eval never uses.

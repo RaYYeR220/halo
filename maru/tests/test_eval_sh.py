@@ -1,5 +1,6 @@
-"""maru/eval.sh turns on local runs only where they drop to nobody (as root), or where the caller turned them on.
-A fake python records the environment the eval's Python steps would see, then stops the script."""
+"""maru/eval.sh turns on local runs only where they drop to nobody (as root), or where the caller turned them on, and
+builds the rows of the splits and variants it is asked for. A fake python records the environment and the arguments
+of the eval's first Python step, then stops the script."""
 
 import os
 import subprocess
@@ -24,7 +25,7 @@ def stage():
         root.chmod(0o777)
         bin_dir = root / "bin"
         bin_dir.mkdir(mode=0o755)
-        (bin_dir / "python").write_text('#!/bin/sh\nenv > "$MARKER"\nexit 1\n')
+        (bin_dir / "python").write_text('#!/bin/sh\nenv > "$MARKER"\necho "$@" > "$MARKER.args"\nexit 1\n')
         (bin_dir / "vllm").write_text("#!/bin/sh\nexec sleep 30\n")
         for fake in bin_dir.iterdir():
             fake.chmod(0o755)
@@ -67,3 +68,20 @@ def test_the_callers_setting_stands(stage):
     assert seen is not None and seen["MARU_ALLOW_LOCAL_RUN"] == "1" and "MARU_RUN_AS" not in seen
     _, seen = _eval_sh(stage, None, MARU_ALLOW_LOCAL_RUN="0")
     assert seen is not None and seen["MARU_ALLOW_LOCAL_RUN"] == "0"
+
+
+def _row_builder_lists(stage: Path, **env: str) -> tuple[list[str], list[str]]:
+    """The splits and the variants eval.sh hands maru.data.to_halo."""
+    _eval_sh(stage, None, **env)
+    args = (stage / "env.txt.args").read_text().split()
+    splits, variants, out = (args.index(flag) for flag in ("--splits", "--variants", "--out"))
+    return args[splits + 1 : variants], args[variants + 1 : out]
+
+
+def test_every_split_and_variant_by_default(stage):
+    assert _row_builder_lists(stage) == (["heldout", "ilcb_original", "ilcb_oneoff", "ilcb_conflicting"], ["B", "D"])
+
+
+def test_the_callers_splits_and_variants(stage):
+    lists = _row_builder_lists(stage, MARU_EVAL_SPLITS="heldout ilcb_oneoff", MARU_EVAL_VARIANTS="D")
+    assert lists == (["heldout", "ilcb_oneoff"], ["D"])

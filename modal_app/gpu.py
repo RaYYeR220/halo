@@ -8,6 +8,7 @@
         --out data/maru" --timeout-min 600
     MARU_GPU_ARCH=hopper modal run modal_app/gpu.py::train --gpu H100:4 --run-name smoke-h100 \
         --config configs/maru/smoke-gptoss-stock.yaml --overrides "--attn_implementation=eager ..."
+    modal run --detach modal_app/gpu.py::eval --model /runs/arm-w-2/checkpoint-50 --name arm-w-2-s0 --spawn
 
 The image is Halo's trainer image with the Python environment of Halo's vLLM image under /opt/vllm-env (its patches,
 NCCL shim and gpt-oss parser plugins included), run through /usr/local/bin/vllm and vllm-serve; this checkout is
@@ -536,6 +537,42 @@ def train_job(
     return summary
 
 
+@app.function(**GPU_FUNCTION)
+def eval_job(model: str, name: str, seed: int, settings: dict[str, str], timeout_s: int) -> dict:
+    """``bash maru/eval.sh <model> /runs/eval/<name> <seed>`` with ``settings`` (its MARU_EVAL_* variables) in the
+    environment; stopped before the deadline, the volume committed either way. Returns the run's summary and its
+    results.json, when written."""
+    started = time.monotonic()
+    out_dir = Path(RUNS, "eval", name)
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise FileExistsError(f"{out_dir} is not empty on the volume; pick a new --name")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _log_host()
+    monitor = HostMonitor(out_dir)
+    monitor.start()
+    summary: dict = {"name": name, "model": model, "seed": seed, "settings": settings}
+    proc = pump = None
+    try:
+        command = ["bash", "maru/eval.sh", model, str(out_dir), str(seed)]
+        proc, pump = _start(command, {**os.environ, **settings}, out_dir / "eval.log")
+        try:
+            summary["end"] = f"eval.sh exited {proc.wait(timeout=max(timeout_s - STOP_MARGIN_S, 60))}"
+        except subprocess.TimeoutExpired:
+            summary["end"] = "timeout"
+    finally:
+        _stop(proc)
+        if pump is not None:
+            pump.join(timeout=10)
+        summary.update(monitor.halt())
+        summary["elapsed_s"] = round(time.monotonic() - started, 1)
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        _say(json.dumps(summary, indent=2))
+        runs_volume.commit()
+    results = out_dir / "results.json"
+    summary["results"] = json.loads(results.read_text(encoding="utf-8")) if results.exists() else None
+    return summary
+
+
 @app.function(volumes={RUNS: runs_volume}, cpu=4.0, memory=8192, timeout=3600)
 def prefetch_job(model: str) -> str:
     from huggingface_hub import snapshot_download  # noqa: PLC0415 - in the Halo image only
@@ -613,18 +650,18 @@ def train(
         raise SystemExit(f"{config} is not a file of this checkout")
     timeout_s = timeout_min * 60
     job = train_job.with_options(gpu=gpu, timeout=timeout_s, cpu=cpu)
-    kwargs = dict(
-        entry=entry,
-        config=config,
-        overrides=overrides,
-        run_name=run_name,
-        timeout_s=timeout_s,
-        pre=pre,
-        servers=servers,
-        server_tp=server_tp,
-        server_extra=server_extra,
-        gpu_memory_utilization=gpu_memory_utilization,
-    )
+    kwargs = {
+        "entry": entry,
+        "config": config,
+        "overrides": overrides,
+        "run_name": run_name,
+        "timeout_s": timeout_s,
+        "pre": pre,
+        "servers": servers,
+        "server_tp": server_tp,
+        "server_extra": server_extra,
+        "gpu_memory_utilization": gpu_memory_utilization,
+    }
     if spawn:
         call = job.spawn(gpu_count=_gpu_count(gpu), **kwargs)
         _say(f"spawned {run_name}: function call {call.object_id}")
@@ -633,4 +670,39 @@ def train(
     _say(summary.pop("console_tail"))
     _say(json.dumps(summary, indent=2))
     if summary["end"] != "trainer exited 0":
+        raise SystemExit(1)
+
+
+@app.local_entrypoint(name="eval")
+def eval_model(
+    model: str,
+    name: str,
+    seed: int = 0,
+    splits: str = "",
+    variants: str = "",
+    limit: int = 0,
+    workers: int = 64,
+    gpu: str = "B200",
+    cpu: float = 16.0,
+    timeout_min: int = 120,
+    spawn: bool = False,
+):
+    """``maru/eval.sh`` on one GPU, written to ``/runs/eval/<name>``. ``--model`` is a Hub id or a merged checkpoint
+    on the volume (``/runs/<run>/checkpoint-<step>``). ``--splits`` and ``--variants`` (space-separated) narrow the
+    sets, ``--limit`` the rows per set; empty keeps eval.sh's defaults. ``--spawn`` as on ``train``."""
+    _gpu_count(gpu)
+    settings = {"MARU_EVAL_LIMIT": str(limit), "MARU_EVAL_WORKERS": str(workers)}
+    if splits:
+        settings["MARU_EVAL_SPLITS"] = splits
+    if variants:
+        settings["MARU_EVAL_VARIANTS"] = variants
+    timeout_s = timeout_min * 60
+    job = eval_job.with_options(gpu=gpu, timeout=timeout_s, cpu=cpu)
+    if spawn:
+        call = job.spawn(model, name, seed, settings, timeout_s)
+        _say(f"spawned eval {name}: function call {call.object_id}")
+        return
+    summary = job.remote(model, name, seed, settings, timeout_s)
+    _say(json.dumps(summary, indent=2))
+    if summary["end"] != "eval.sh exited 0":
         raise SystemExit(1)
