@@ -40,44 +40,17 @@ if [ -e "$MODEL" ]; then MODEL=$(cd "$MODEL" && pwd); fi
 mkdir -p "$2"
 OUT=$(cd "$2" && pwd)
 cd "$(dirname "$0")/.."
+# shellcheck source=maru/serve.sh
+source maru/serve.sh
 
-PORT=${MARU_EVAL_PORT:-8000}
-# One served name for every model, so the runs of a base and a trained model compare line for line.
-SERVED=maru-eval
 # The generation contract (template variables, stop token, turn and episode budgets, reasoning effort, sampling).
 CONFIG=configs/maru/gptoss20b-arm-v.yaml
 read -r -a SPLITS <<<"${MARU_EVAL_SPLITS:-heldout ilcb_original ilcb_oneoff ilcb_conflicting}"
 read -r -a VARIANTS <<<"${MARU_EVAL_VARIANTS:-B D}"
 
-# The gpt-oss serving flags of agent-docs/models/gpt-oss.md; VLLM_SERVER_DEV_MODE=0 closes the weight-sync routes,
-# which an eval never uses.
-VLLM_SERVER_DEV_MODE=0 "${MARU_VLLM:-vllm}" serve "$MODEL" --served-model-name "$SERVED" --port "$PORT" \
-  --chat-template jinja-templates/gpt-oss/gpt-oss-harmony.jinja \
-  --enable-auto-tool-choice --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py --tool-call-parser gpt_oss_text \
-  --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py --reasoning-parser openai_gptoss \
-  --moe-backend triton >"$OUT/vllm.log" 2>&1 &
-SERVER=$!
-trap 'kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true' EXIT
-
+start_server "$MODEL" "$OUT/vllm.log"
 python -m maru.data.to_halo --splits "${SPLITS[@]}" --variants "${VARIANTS[@]}" --out "$OUT/data"
-
-healthy() {
-  python -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)"     "http://localhost:$PORT/health" 2>/dev/null
-}
-# Up to 30 minutes for the server, a first download of the weights included.
-for _ in $(seq 360); do
-  if healthy; then break; fi
-  if ! kill -0 "$SERVER" 2>/dev/null; then
-    tail -n 50 "$OUT/vllm.log" >&2
-    echo "vLLM exited before it was healthy; its log is $OUT/vllm.log" >&2
-    exit 1
-  fi
-  sleep 5
-done
-if ! healthy; then
-  echo "vLLM is not healthy after 30 minutes; its log is $OUT/vllm.log" >&2
-  exit 1
-fi
+wait_healthy "$OUT/vllm.log"
 
 for split in "${SPLITS[@]}"; do
   for variant in "${VARIANTS[@]}"; do
