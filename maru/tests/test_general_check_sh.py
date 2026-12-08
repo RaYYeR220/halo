@@ -54,7 +54,8 @@ def test_the_served_model_is_checked(tmp_path):
     python = Path(f"{marker}.python").read_text().split()
     assert python == [
         "-m", "maru.general_check", "--base_url", "http://localhost:8000/v1", "--model", "maru-eval",
-        "--out_dir", str(tmp_path / "out"), "--seed", "3", "--limit", "5", "--workers", "128",
+        "--checkpoint", str(model), "--out_dir", str(tmp_path / "out"), "--seed", "3", "--limit", "5",
+        "--workers", "128",
     ]  # fmt: skip
 
 

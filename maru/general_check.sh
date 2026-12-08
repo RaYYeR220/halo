@@ -26,5 +26,5 @@ source maru/serve.sh
 
 start_server "$MODEL" "$OUT/vllm.log"
 wait_healthy "$OUT/vllm.log"
-python -m maru.general_check --base_url "http://localhost:$PORT/v1" --model "$SERVED" --out_dir "$OUT" \
-  --seed "$SEED" --limit "${MARU_GENERAL_LIMIT:-0}" --workers "${MARU_GENERAL_WORKERS:-128}"
+python -m maru.general_check --base_url "http://localhost:$PORT/v1" --model "$SERVED" --checkpoint "$MODEL" \
+  --out_dir "$OUT" --seed "$SEED" --limit "${MARU_GENERAL_LIMIT:-0}" --workers "${MARU_GENERAL_WORKERS:-128}"

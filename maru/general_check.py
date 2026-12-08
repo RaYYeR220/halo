@@ -422,6 +422,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--base_url", help="the server's OpenAI-compatible root, e.g. http://localhost:8000/v1")
     parser.add_argument("--model", help="the served model name")
+    parser.add_argument("--checkpoint", help="what the server serves (a path or Hub id), recorded in general.json")
     parser.add_argument("--out_dir", required=True)
     parser.add_argument("--seed", type=int, default=0, help="seeds every request; the sets stay fixed")
     parser.add_argument("--limit", type=int, default=0, help="items per set, 0 = the whole fixed set")
@@ -432,7 +433,12 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    result: dict[str, Any] = {"model": args.model, "seed": args.seed, "set_seed": SET_SEED}
+    result: dict[str, Any] = {
+        "checkpoint": args.checkpoint,
+        "model": args.model,
+        "seed": args.seed,
+        "set_seed": SET_SEED,
+    }
     if args.replies:
         records = _read_jsonl(args.replies)
         result["replies"] = str(args.replies)
