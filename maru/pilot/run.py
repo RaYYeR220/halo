@@ -9,16 +9,13 @@ Writes one jsonl of episodes per set and summary.json under ``--out``.
 import argparse
 import json
 import logging
-import os
 import random
 import threading
-import urllib.request
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI
-
+from maru import openrouter
 from maru.core import jsonl
 from maru.core.runner import LocalRunner
 from maru.core.task import Task
@@ -28,7 +25,6 @@ from maru.pilot.summary import summarize
 
 logger = logging.getLogger(__name__)
 
-BASE_URL = "https://openrouter.ai/api/v1"
 MODEL = "openai/gpt-oss-20b"
 # (set name, task file under --data, kind, prompt variant); every set draws the same seeded sample of its file and kind.
 PLAN = (
@@ -41,15 +37,6 @@ PLAN = (
     ("ilcb_oneoff_D", "ilcb_oneoff.jsonl", "oneoff", "D"),
     ("ilcb_conflicting_D", "ilcb_conflicting.jsonl", "conflicting", "D"),
 )
-
-
-def openrouter_usage_usd() -> float:
-    """What the key has spent so far, from OpenRouter's key endpoint."""
-    request = urllib.request.Request(
-        f"{BASE_URL}/key", headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return float(json.load(response)["data"]["usage"])
 
 
 def provider_body(effort: str, allow_fallbacks: bool) -> dict[str, Any]:
@@ -136,10 +123,10 @@ def main() -> None:
     for name, rows in episodes.items():
         files[name].writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
 
-    client = OpenAI(base_url=BASE_URL, api_key=os.environ["OPENROUTER_API_KEY"], timeout=180, max_retries=2)
+    client = openrouter.build_client()
     runner = LocalRunner()
     body = provider_body(args.effort, args.allow_fallbacks)
-    usage_before = openrouter_usage_usd()
+    usage_before = openrouter.usage_usd()
     spent = sum(row["usage"]["cost"] for rows in episodes.values() for row in rows)
     lock = threading.Lock()
 
@@ -185,7 +172,7 @@ def main() -> None:
     for handle in files.values():
         handle.close()
 
-    usage_after = openrouter_usage_usd()
+    usage_after = openrouter.usage_usd()
     summary = {
         "model": args.model,
         "provider_body": body,
