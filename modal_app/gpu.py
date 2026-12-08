@@ -8,7 +8,7 @@
         --out data/maru" --timeout-min 600
     MARU_GPU_ARCH=hopper modal run modal_app/gpu.py::train --gpu H100:4 --run-name smoke-h100 \
         --config configs/maru/smoke-gptoss-stock.yaml --overrides "--attn_implementation=eager ..."
-    modal run --detach modal_app/gpu.py::eval --model /runs/arm-w-2/checkpoint-50 --name arm-w-2-s0 --spawn
+    modal run modal_app/gpu.py::app.eval --model /runs/arm-w-2/checkpoint-50 --name arm-w-2-s0 --limit 20
 
 The image is Halo's trainer image with the Python environment of Halo's vLLM image under /opt/vllm-env (its patches,
 NCCL shim and gpt-oss parser plugins included), run through /usr/local/bin/vllm and vllm-serve; this checkout is
@@ -673,6 +673,16 @@ def train(
         raise SystemExit(1)
 
 
+def _eval_settings(splits: str, variants: str, limit: int, workers: int) -> dict[str, str]:
+    """maru/eval.sh's MARU_EVAL_* variables; an empty ``splits`` or ``variants`` keeps eval.sh's own default."""
+    settings = {"MARU_EVAL_LIMIT": str(limit), "MARU_EVAL_WORKERS": str(workers)}
+    if splits:
+        settings["MARU_EVAL_SPLITS"] = splits
+    if variants:
+        settings["MARU_EVAL_VARIANTS"] = variants
+    return settings
+
+
 @app.local_entrypoint(name="eval")
 def eval_model(
     model: str,
@@ -685,24 +695,15 @@ def eval_model(
     gpu: str = "B200",
     cpu: float = 16.0,
     timeout_min: int = 120,
-    spawn: bool = False,
 ):
-    """``maru/eval.sh`` on one GPU, written to ``/runs/eval/<name>``. ``--model`` is a Hub id or a merged checkpoint
-    on the volume (``/runs/<run>/checkpoint-<step>``). ``--splits`` and ``--variants`` (space-separated) narrow the
-    sets, ``--limit`` the rows per set; empty keeps eval.sh's defaults. ``--spawn`` as on ``train``."""
+    """``maru/eval.sh`` on one GPU, written to ``/runs/eval/<name>``, with this client attached throughout; a long eval
+    goes through ``modal_app/launch.py eval`` on the deployed app instead. ``--model`` is a Hub id or a merged
+    checkpoint on the volume (``/runs/<run>/checkpoint-<step>``). ``--splits`` and ``--variants`` (space-separated)
+    narrow the sets, ``--limit`` the rows per set."""
     _gpu_count(gpu)
-    settings = {"MARU_EVAL_LIMIT": str(limit), "MARU_EVAL_WORKERS": str(workers)}
-    if splits:
-        settings["MARU_EVAL_SPLITS"] = splits
-    if variants:
-        settings["MARU_EVAL_VARIANTS"] = variants
     timeout_s = timeout_min * 60
     job = eval_job.with_options(gpu=gpu, timeout=timeout_s, cpu=cpu)
-    if spawn:
-        call = job.spawn(model, name, seed, settings, timeout_s)
-        _say(f"spawned eval {name}: function call {call.object_id}")
-        return
-    summary = job.remote(model, name, seed, settings, timeout_s)
+    summary = job.remote(model, name, seed, _eval_settings(splits, variants, limit, workers), timeout_s)
     _say(json.dumps(summary, indent=2))
     if summary["end"] != "eval.sh exited 0":
         raise SystemExit(1)

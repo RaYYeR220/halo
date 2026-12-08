@@ -1,4 +1,4 @@
-"""Start a long training job on the deployed ``maru-gpu`` app, so it runs to its end with no client attached.
+"""Start a long training or eval job on the deployed ``maru-gpu`` app, so it runs to its end with no client attached.
 
 A call made from ``modal run`` belongs to an ephemeral app: Modal stops it once the local entrypoint returns or the
 client goes away, ``--detach`` and ``.spawn()`` included. A function of a deployed app does not depend on the client.
@@ -7,8 +7,10 @@ client goes away, ``--detach`` and ``.spawn()`` included. A function of a deploy
     python modal_app/launch.py train --run-name arm-v-3 --config configs/maru/gptoss20b-arm-v.yaml \
         --gpu B200:2 --cpu 8 --module maru.train --timeout-min 260 \
         --pre "python -m maru.data.to_halo --splits train --variants B --out data/maru"
+    python modal_app/launch.py eval --model unsloth/gpt-oss-20b-BF16 --name base-s1 --seed 1         --splits heldout --variants B
 
-Follow a run with ``modal app logs maru-gpu``; its summary and logs land in ``/runs/<run>/log`` on ``maru-runs``.
+Follow a job with ``modal app logs maru-gpu``. A run's summary and logs land in ``/runs/<run>/log`` on ``maru-runs``,
+an eval's results.json, trajectories and logs in ``/runs/eval/<name>``.
 """
 
 import argparse
@@ -18,7 +20,7 @@ from pathlib import Path
 import modal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gpu import CHECKOUT, _entry, _gpu_count  # noqa: E402
+from gpu import CHECKOUT, _entry, _eval_settings, _gpu_count  # noqa: E402
 
 APP = "maru-gpu"
 
@@ -40,7 +42,26 @@ def main() -> None:
     train.add_argument("--server-extra", default="")
     train.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     train.add_argument("--cpu", type=float, default=8.0)
+    evaluate = sub.add_parser("eval", help="bash maru/eval.sh <model> /runs/eval/<name> <seed> on one GPU")
+    evaluate.add_argument("--model", required=True, help="a Hub id or a merged checkpoint on the volume")
+    evaluate.add_argument("--name", required=True)
+    evaluate.add_argument("--seed", type=int, default=0)
+    evaluate.add_argument("--splits", default="", help="space-separated; empty scores every split")
+    evaluate.add_argument("--variants", default="", help="space-separated; empty scores B and D")
+    evaluate.add_argument("--limit", type=int, default=0, help="rows per set, 0 = all")
+    evaluate.add_argument("--workers", type=int, default=64)
+    evaluate.add_argument("--gpu", default="B200")
+    evaluate.add_argument("--cpu", type=float, default=16.0)
+    evaluate.add_argument("--timeout-min", type=int, default=120)
     args = parser.parse_args()
+    if args.job == "eval":
+        _gpu_count(args.gpu)
+        timeout_s = args.timeout_min * 60
+        job = modal.Function.from_name(APP, "eval_job").with_options(gpu=args.gpu, timeout=timeout_s, cpu=args.cpu)
+        settings = _eval_settings(args.splits, args.variants, args.limit, args.workers)
+        call = job.spawn(args.model, args.name, args.seed, settings, timeout_s)
+        sys.stdout.write(f"spawned eval {args.name} on deployed {APP}: function call {call.object_id}\n")
+        return
 
     if not (CHECKOUT / args.config).is_file():
         raise SystemExit(f"{args.config} is not a file of this checkout")
@@ -59,7 +80,7 @@ def main() -> None:
         server_extra=args.server_extra,
         gpu_memory_utilization=args.gpu_memory_utilization,
     )
-    print(f"spawned {args.run_name} on deployed {APP}: function call {call.object_id}")
+    sys.stdout.write(f"spawned {args.run_name} on deployed {APP}: function call {call.object_id}\n")
 
 
 if __name__ == "__main__":
