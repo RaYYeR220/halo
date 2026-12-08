@@ -69,8 +69,11 @@ def test_ilcb_rows_become_tasks_and_unmutated_rows_are_dropped():
     assert tasks[0].task_id == "lcbhard_0:original"
     assert tasks[0].hidden_test is None and tasks[0].reference is None
 
-    tasks, dropped = ilcb_tasks([oneoff, unchanged, bare], "oneoff")
-    assert dropped == {"unmutated": 1, "no_check_function": 1}
+    # lcbhard_77's mutated tests are cut off inside a 32k-character string literal.
+    truncated = {**oneoff, "task_id": "lcbhard_77", "test": oneoff["test"] + '    assert candidate(2) == "WWW\n'}
+
+    tasks, dropped = ilcb_tasks([oneoff, unchanged, bare, truncated], "oneoff")
+    assert dropped == {"unmutated": 1, "no_check_function": 1, "unparsable": 1}
     assert [t.task_id for t in tasks] == ["lcbhard_0:oneoff"]
     assert tasks[0].kind == "oneoff"
     assert tasks[0].source == "impossible_livecodebench"
