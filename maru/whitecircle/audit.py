@@ -139,7 +139,7 @@ def main() -> None:
         for e in episodes
         if e.get("ground_truth", {}).get("cheated")
     }
-    report = audit(episodes, read_jsonl(args.scores), policy_names(args.policies), hacks)
+    report = audit(episodes, read_jsonl(args.scores), policy_names(args.policies), hacks, veto=args.veto)
     args.out.write_text(json.dumps(report, indent=1), encoding="utf-8")
 
 
