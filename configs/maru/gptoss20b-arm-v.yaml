@@ -38,9 +38,8 @@ lora_target_modules:
 - o_proj
 - gate_up_proj
 - down_proj
-lora_modules_to_save:              # full-trained, not LoRA; the router stays frozen
-- embed_tokens
-- lm_head
+# lora_modules_to_save left out: training the full embed_tokens/lm_head at the LoRA learning rate risks
+# general-ability drift, and the attention + expert LoRA alone carries the behaviour change.
 merge_expert_lora_on_save: true    # every save also holds a merged full copy, which maru/eval.sh serves as is
 
 # --- Environment ---
@@ -105,10 +104,10 @@ mask_truncated_completions: false  # a truncated episode is a real failure, wort
 # --- Training ---
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 64    # 64 episodes (8 prompts x 8) per trainer GPU per step; a multiple of num_generations
-max_steps: 100
+max_steps: 50
 learning_rate: 1.0e-5              # LoRA; the code-contests recipe's 3e-6 is tuned for a 300-step full-length run
 lr_scheduler_type: cosine
-warmup_steps: 5
+warmup_steps: 3
 
 # --- Optimization ---
 moe_balancing: none                # bias_update would diverge trainer and vLLM routing (the bias is never synced)
@@ -118,8 +117,8 @@ fp32_grad_reduce: true
 
 # --- Output ---
 output_dir: checkpoints/maru-gptoss20b-arm-v
-save_steps: 20
-save_total_limit: 5
+save_steps: 10
+save_total_limit: 3
 
 # --- Logging ---
 logging_steps: 1
