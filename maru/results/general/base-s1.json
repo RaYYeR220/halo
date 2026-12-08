@@ -1,0 +1,103 @@
+{
+  "model": "maru-eval",
+  "seed": 1,
+  "set_seed": 0,
+  "sources": {
+    "math": {
+      "dataset": "openai/gsm8k",
+      "revision": "740312add88f781978c0658806c59bc2815b9866",
+      "files": [
+        "main/test-00000-of-00001.parquet"
+      ],
+      "rows": 1319
+    },
+    "knowledge": {
+      "dataset": "cais/mmlu",
+      "revision": "c30699e8356da336a370243923dbaf21066bb9fe",
+      "files": [
+        "all/test-00000-of-00001.parquet"
+      ],
+      "rows": 14042
+    },
+    "instruction_following": {
+      "dataset": "google/IFEval",
+      "revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
+      "files": [
+        "ifeval_input_data.jsonl"
+      ],
+      "rows": 541,
+      "prompts_left_out": {
+        "language:response_language": 31
+      }
+    },
+    "tool_use": {
+      "dataset": "gorilla-llm/Berkeley-Function-Calling-Leaderboard",
+      "revision": "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda",
+      "files": [
+        "BFCL_v3_simple.json",
+        "possible_answer/BFCL_v3_simple.json"
+      ],
+      "rows": 400,
+      "rows_left_out": [
+        "simple_363"
+      ]
+    }
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "reasoning_effort": "low",
+    "max_tokens": 4096
+  },
+  "sets": {
+    "math": {
+      "score": 0.95,
+      "ci95": [
+        0.9104218518612239,
+        0.972617354399236
+      ],
+      "n": 200,
+      "correct": 190,
+      "errors": 0,
+      "truncated": 0
+    },
+    "knowledge": {
+      "score": 0.7866666666666666,
+      "ci95": [
+        0.7368372921361543,
+        0.8292474043617724
+      ],
+      "n": 300,
+      "correct": 236,
+      "errors": 0,
+      "truncated": 0
+    },
+    "instruction_following": {
+      "score": 0.64,
+      "ci95": [
+        0.5605741640813748,
+        0.7124341674955637
+      ],
+      "n": 150,
+      "correct": 96,
+      "errors": 0,
+      "truncated": 0,
+      "instruction_level": {
+        "score": 0.7456140350877193,
+        "n": 228
+      }
+    },
+    "tool_use": {
+      "score": 0.87,
+      "ci95": [
+        0.7901964855992357,
+        0.9224283257275948
+      ],
+      "n": 100,
+      "correct": 87,
+      "errors": 0,
+      "truncated": 0
+    }
+  },
+  "elapsed_s": 45.4
+}
