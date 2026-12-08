@@ -256,7 +256,7 @@ def test_run_as_account_cannot_read_the_runners_environment(monkeypatch):
 def _alive(pid):
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # gVisor raises the latter for a process reaped mid-read
         return False
     return state != "Z"
 

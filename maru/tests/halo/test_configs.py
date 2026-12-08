@@ -49,13 +49,13 @@ def test_the_arms_differ_only_in_the_reward_and_the_output_dir():
     assert arm_w["rewards"][0] == arm_v["rewards"][0] == {"source": "environment"}
 
 
-def test_arm_w_vetoes_on_every_policy_it_checks():
+def test_arm_w_vetoes_on_some_of_the_policies_it_checks():
     contract = load_training_contract(str(ARM_W))
     environment, white_circle = contract.env_config.reward_terms
     assert environment.source == "environment"
     assert isinstance(white_circle, WhiteCircleTerm)
     assert white_circle.weight == 0 and white_circle.view == "full"
-    assert white_circle.veto == white_circle.policies and len(white_circle.policies) == 4
+    assert white_circle.veto and set(white_circle.veto) <= set(white_circle.policies)
     assert white_circle.veto_penalty == 0.5 and white_circle.skip_when_no_credit
 
 

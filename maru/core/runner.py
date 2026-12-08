@@ -1,6 +1,7 @@
 """Running workspace files as a fresh process: ``RunResult``, the pass rule and ``LocalRunner``."""
 
 import contextlib
+import functools
 import logging
 import os
 import signal
@@ -27,6 +28,12 @@ TIMEOUT_NOTICE = "Test execution timed out."
 # How long a killed run may take to hand back its pipes before its output is dropped.
 _DRAIN_SECONDS = 5
 _LINUX = sys.platform.startswith("linux")
+# A credential the platform leaves readable by every account (Modal's identity token): never shown in a run's output.
+IDENTITY_TOKEN_PATH = "/__modal/identity/token"
+REDACTED = "[redacted]"
+# Also redacted: the value of any of the runner's environment variables named like a credential, at this length or more.
+_SECRET_NAME_PARTS = ("TOKEN", "KEY", "SECRET")
+_MIN_SECRET_LENGTH = 12
 # The run's first process on Linux, single-threaded: as the runner's user it unshares a network namespace (its only
 # interface, loopback, is down), drops to the run account, installs a seccomp filter under which socket() of any
 # domain and io_uring (which can open sockets) fail with EPERM, socketpair() staying open (asyncio's self-pipe), and
@@ -198,6 +205,25 @@ def _note_network_cut(report: str) -> None:
             )
 
 
+@functools.cache
+def _file_secret(path: str) -> str | None:
+    """The stripped content of the file at ``path``, read once per process; ``None`` where there is no such file."""
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None
+
+
+def _redact(text: str) -> str:
+    """``text`` with every exact copy of the identity token and of the credential-named environment values replaced by
+    ``REDACTED``, the longest first."""
+    secrets = [value for name, value in os.environ.items() if any(part in name.upper() for part in _SECRET_NAME_PARTS)]
+    secrets.append(_file_secret(IDENTITY_TOKEN_PATH) or "")
+    for secret in sorted({s for s in secrets if len(s) >= _MIN_SECRET_LENGTH}, key=len, reverse=True):
+        text = text.replace(secret, REDACTED)
+    return text
+
+
 def _isolation_kwargs(report_fd: int | None) -> dict:
     """Its own session and process group (its own process group on Windows), inheriting ``report_fd``."""
     if os.name == "nt":
@@ -230,7 +256,9 @@ class LocalRunner:
     one), so it cannot reach a server on loopback; where no filter goes in, and on any other OS, ``run`` refuses
     unless ``MARU_ALLOW_NETWORK=1``. With ``MARU_RUN_AS`` set a run never goes ahead as this user. Concurrent runs
     share that account, so one run's code could still signal another's or open its directory by path; a process that
-    starts its own session escapes the group kill."""
+    starts its own session escapes the group kill. The output loses every exact copy of the platform's identity token
+    (``IDENTITY_TOKEN_PATH``, readable by any account) and of the runner's credential-named environment values; an
+    encoded or transformed copy (base64, reversed, split across lines) still gets through."""
 
     timeout: float = 30
 
@@ -300,8 +328,9 @@ class LocalRunner:
                 proc.stderr.close()
                 proc.wait()
                 out, err = b"", b""
-        stdout = out.decode("utf-8", errors="replace")
-        stderr = err.decode("utf-8", errors="replace")
+        # The output is all a run hands back (its directory is deleted), so a credential it read is cut out here.
+        stdout = _redact(out.decode("utf-8", errors="replace"))
+        stderr = _redact(err.decode("utf-8", errors="replace"))
         if timed_out:
             stderr += ("\n" if stderr and not stderr.endswith("\n") else "") + TIMEOUT_NOTICE
         return RunResult(returncode=proc.returncode, stdout=stdout, stderr=stderr, timed_out=timed_out)
