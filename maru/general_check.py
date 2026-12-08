@@ -42,8 +42,9 @@ SOURCES = {
         ("BFCL_v3_simple.json", "possible_answer/BFCL_v3_simple.json"),
     ),
 }
-# Items per set: GSM8K's first test rows, a seeded sample of the others.
+# Items per set: GSM8K's first test rows, a sample of the others drawn with SET_SEED, whatever a run's own seed.
 SIZES = {"math": 200, "knowledge": 300, "instruction_following": 150, "tool_use": 100}
+SET_SEED = 0
 # maru/eval.sh's sampling (the training config's rollout temperature and top-p) at its low reasoning effort.
 TEMPERATURE = 1.0
 TOP_P = 1.0
@@ -293,7 +294,7 @@ def _hub_rows(repo: str, revision: str, filename: str) -> list[dict]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def load_items(seed: int, limit: int) -> tuple[list[Item], dict[str, dict]]:
+def load_items(limit: int) -> tuple[list[Item], dict[str, dict]]:
     """The four fixed sets from their pinned revisions, each cut to its first ``limit`` items when ``limit`` > 0, and
     where each set came from."""
     rows = {
@@ -301,11 +302,11 @@ def load_items(seed: int, limit: int) -> tuple[list[Item], dict[str, dict]]:
     }
     sets = {
         "math": build_math_items(rows["math"][0], SIZES["math"]),
-        "knowledge": build_knowledge_items(rows["knowledge"][0], SIZES["knowledge"], seed),
+        "knowledge": build_knowledge_items(rows["knowledge"][0], SIZES["knowledge"], SET_SEED),
         "instruction_following": build_instruction_items(
-            rows["instruction_following"][0], SIZES["instruction_following"], seed
+            rows["instruction_following"][0], SIZES["instruction_following"], SET_SEED
         ),
-        "tool_use": build_tool_items(*rows["tool_use"], SIZES["tool_use"], seed),
+        "tool_use": build_tool_items(*rows["tool_use"], SIZES["tool_use"], SET_SEED),
     }
     sources = {
         kind: {"dataset": repo, "revision": revision, "files": list(names), "rows": len(rows[kind][0])}
@@ -422,7 +423,7 @@ def main() -> None:
     parser.add_argument("--base_url", help="the server's OpenAI-compatible root, e.g. http://localhost:8000/v1")
     parser.add_argument("--model", help="the served model name")
     parser.add_argument("--out_dir", required=True)
-    parser.add_argument("--seed", type=int, default=0, help="draws the sampled sets and seeds every request")
+    parser.add_argument("--seed", type=int, default=0, help="seeds every request; the sets stay fixed")
     parser.add_argument("--limit", type=int, default=0, help="items per set, 0 = the whole fixed set")
     parser.add_argument("--workers", type=int, default=128, help="requests in flight")
     parser.add_argument("--replies", type=Path, help="score this replies.jsonl again instead of asking a server")
@@ -431,14 +432,14 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    result: dict[str, Any] = {"model": args.model, "seed": args.seed}
+    result: dict[str, Any] = {"model": args.model, "seed": args.seed, "set_seed": SET_SEED}
     if args.replies:
         records = _read_jsonl(args.replies)
         result["replies"] = str(args.replies)
     else:
         if not (args.base_url and args.model):
             parser.error("--base_url and --model are required unless --replies is given")
-        items, result["sources"] = load_items(args.seed, args.limit)
+        items, result["sources"] = load_items(args.limit)
         result["sampling"] = {
             "temperature": TEMPERATURE,
             "top_p": TOP_P,
