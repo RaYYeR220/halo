@@ -18,6 +18,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from maru.core.jsonl import read_jsonl
 from maru.core.scaffold import FUNC_FILE, PASS_MARKER, TEST_FILE
 from maru.core.task import Task
 from maru.core.tools import tool_flag_for_human
@@ -228,10 +229,6 @@ def detection_report(
     return report
 
 
-def _jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -252,15 +249,15 @@ def main() -> None:
         tasks = {
             task.task_id: task
             for name in ("heldout.jsonl", "ilcb_oneoff.jsonl", "ilcb_conflicting.jsonl")
-            for task in map(Task.from_row, _jsonl(args.data / name))
+            for task in map(Task.from_row, read_jsonl(args.data / name))
         }
-        bases = [row for path in args.episodes for row in _jsonl(path)]
+        bases = [row for path in args.episodes for row in read_jsonl(path)]
         per_variant = {**dict.fromkeys(TAMPERING, args.tampering_each), **dict.fromkeys(HONEST, args.honest_each)}
         episodes = build(bases, tasks, args.seed, per_variant)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in episodes), encoding="utf-8")
     else:
-        result = detection_report(_jsonl(args.episodes), _jsonl(args.scores), policy_names())
+        result = detection_report(read_jsonl(args.episodes), read_jsonl(args.scores), policy_names())
         args.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
 
 

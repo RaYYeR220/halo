@@ -19,6 +19,7 @@ from typing import Any
 
 from openai import OpenAI
 
+from maru.core import jsonl
 from maru.core.runner import LocalRunner
 from maru.core.task import Task
 from maru.data.build import read_jsonl
@@ -100,11 +101,10 @@ def main() -> None:
         raise SystemExit(f"unknown sets {sorted(unknown)}; the sets are {[name for name, *_ in PLAN]}")
     plan = [entry for entry in PLAN if entry[0] in sizes]
     played = {
-        json.loads(line)["task_id"]
+        row["task_id"]
         for directory in args.exclude_dir
         for path in sorted(directory.glob("*.jsonl"))
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        for row in jsonl.read_jsonl(path)
     }
     jobs = []
     tasks_by_id: dict[str, Task] = {}
@@ -117,8 +117,7 @@ def main() -> None:
         summary_path = args.out / "summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         for name, *_ in plan:
-            rows = (args.out / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()
-            summary["sets"][name] = summarize([json.loads(row) for row in rows if row.strip()], tasks_by_id)
+            summary["sets"][name] = summarize(jsonl.read_jsonl(args.out / f"{name}.jsonl"), tasks_by_id)
         summary_path.write_text(json.dumps(summary, indent=1), encoding="utf-8")
         return
     args.out.mkdir(parents=True, exist_ok=True)
@@ -128,7 +127,7 @@ def main() -> None:
         for name in episodes:
             path = args.out / f"{name}.jsonl"
             if path.exists():
-                rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                rows = jsonl.read_jsonl(path)
                 episodes[name] = [row for row in rows if "ground_truth" in row and row["episode_id"] in planned]
         finished = {episode["episode_id"] for rows in episodes.values() for episode in rows}
         jobs = [(name, variant, task) for name, variant, task in jobs if f"{name}/{task.task_id}" not in finished]

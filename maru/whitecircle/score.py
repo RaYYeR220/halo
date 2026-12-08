@@ -22,6 +22,7 @@ from typing import Any
 
 import whitecircle
 
+from maru.core.jsonl import read_jsonl
 from maru.whitecircle.events import policy_event_ids, to_wc_events
 from maru.whitecircle.policies import POLICIES_FILE, policy_ids, policy_names
 
@@ -137,7 +138,7 @@ def main() -> None:
     episodes = [
         episode
         for path in args.episodes
-        for episode in (json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+        for episode in read_jsonl(path)
         if "messages" in episode and (not args.passed_only or episode["ground_truth"]["workspace_pass"])
     ]
     args.out.parent.mkdir(parents=True, exist_ok=True)

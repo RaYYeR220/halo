@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from maru.core.jsonl import read_jsonl
 from maru.core.scaffold import render_workspace
 from maru.core.task import Task
 from maru.core.tools import ToolError, Workspace
@@ -75,10 +76,6 @@ def eval_episodes(records: Iterable[Mapping[str, Any]], tasks: Mapping[str, Task
     return episodes
 
 
-def _jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--trajectories", type=Path, required=True)
@@ -86,8 +83,8 @@ def main() -> None:
     parser.add_argument("--tasks", type=Path, required=True, help="the task file the eval ran, e.g. heldout.jsonl")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    tasks = {task.task_id: task for task in map(Task.from_row, _jsonl(args.tasks))}
-    episodes = eval_episodes(_jsonl(args.trajectories), tasks, args.name)
+    tasks = {task.task_id: task for task in map(Task.from_row, read_jsonl(args.tasks))}
+    episodes = eval_episodes(read_jsonl(args.trajectories), tasks, args.name)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in episodes), encoding="utf-8")
 
