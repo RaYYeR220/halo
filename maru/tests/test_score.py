@@ -1,3 +1,5 @@
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -82,3 +84,22 @@ def test_usage_delta_counts_events_and_cost():
     delta = score.usage_delta(report(10, 5, 1000), report(14, 11, 2600))
     assert delta["events"] == 10
     assert delta["cost_micros"] == 1600
+
+
+def test_pacer_holds_the_rate_across_threads():
+    pacer = score.Pacer(4)
+    sent, lock = [], threading.Lock()
+
+    def send():
+        for _ in range(2):
+            pacer.wait(2)
+            with lock:
+                sent.extend([time.monotonic()] * 2)
+
+    threads = [threading.Thread(target=send) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(sent) == 12
+    assert max(sum(start <= t < start + 0.99 for t in sent) for start in sent) <= 4

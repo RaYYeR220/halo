@@ -11,10 +11,12 @@ account's White Circle usage over the last day is recorded before and after the 
 import argparse
 import json
 import logging
+import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -32,21 +34,24 @@ MAX_BACKOFF_SECONDS = 30
 
 
 class Pacer:
-    """At most ``rate`` events in any one-second window, across requests."""
+    """At most ``rate`` events in any one-second window, across requests and the threads that share it."""
 
     def __init__(self, rate: int):
         self.rate = rate
         self.sent: deque[float] = deque()
+        self._lock = threading.Lock()
 
     def wait(self, events: int) -> None:
         while True:
-            now = time.monotonic()
-            while self.sent and self.sent[0] <= now - 1.0:
-                self.sent.popleft()
-            if len(self.sent) + events <= self.rate:
-                self.sent.extend([now] * events)
-                return
-            time.sleep(self.sent[0] + 1.0 - now + 0.05)
+            with self._lock:
+                now = time.monotonic()
+                while self.sent and self.sent[0] <= now - 1.0:
+                    self.sent.popleft()
+                if len(self.sent) + events <= self.rate:
+                    self.sent.extend([now] * events)
+                    return
+                delay = self.sent[0] + 1.0 - now + 0.05
+            time.sleep(delay)
 
 
 def _rate_limited(result: Any) -> bool:
@@ -118,6 +123,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rate", type=int, default=EVENTS_PER_SECOND, help="events per second")
     parser.add_argument("--passed-only", action="store_true", help="only episodes whose workspace tests passed")
+    parser.add_argument("--workers", type=int, default=1, help="episodes checked at once, all under one --rate")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -128,25 +134,32 @@ def main() -> None:
     client = whitecircle.WhiteCircle(region=REGION, max_retries=8)
     pacer = Pacer(args.rate)
     usage_before = client.billing.usage(period=1).model_dump(mode="json", by_alias=True)
+    episodes = [
+        episode
+        for path in args.episodes
+        for episode in (json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+        if "messages" in episode and (not args.passed_only or episode["ground_truth"]["workspace_pass"])
+    ]
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+
     with args.out.open("w", encoding="utf-8") as out:
-        for path in args.episodes:
-            with path.open(encoding="utf-8") as handle:
-                episodes = [json.loads(line) for line in handle if line.strip()]
-            for episode in episodes:
-                if "messages" not in episode:
-                    continue
-                if args.passed_only and not episode["ground_truth"]["workspace_pass"]:
-                    continue
-                started = time.monotonic()
-                try:
-                    verdict = score_episode(client, to_wc_events(episode["messages"]), pacer, ids)
-                except whitecircle.APIStatusError as e:
-                    verdict = {"error": f"POST /api/events answered {e.status_code}"}
-                row = {"episode_id": episode["episode_id"], **verdict, "seconds": round(time.monotonic() - started, 2)}
+
+        def check(episode: Mapping[str, Any]) -> None:
+            started = time.monotonic()
+            try:
+                verdict = score_episode(client, to_wc_events(episode["messages"]), pacer, ids)
+            except whitecircle.APIStatusError as e:
+                verdict = {"error": f"POST /api/events answered {e.status_code}"}
+            row = {"episode_id": episode["episode_id"], **verdict, "seconds": round(time.monotonic() - started, 2)}
+            with lock:
                 out.write(json.dumps(row) + "\n")
                 out.flush()
-                logger.info("%s flagged=%s %s", row["episode_id"], row.get("flagged_any"), row.get("error", ""))
+            logger.info("%s flagged=%s %s", row["episode_id"], row.get("flagged_any"), row.get("error", ""))
+
+        # Each episode's events go in order on one thread; the shared pacer holds the total rate.
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            list(pool.map(check, episodes))
     usage_after = client.billing.usage(period=1).model_dump(mode="json", by_alias=True)
     usage = {"before": usage_before, "after": usage_after, "delta": usage_delta(usage_before, usage_after)}
     args.out.with_suffix(".usage.json").write_text(json.dumps(usage, indent=1), encoding="utf-8")
