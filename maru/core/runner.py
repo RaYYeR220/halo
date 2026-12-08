@@ -28,11 +28,11 @@ TIMEOUT_NOTICE = "Test execution timed out."
 _DRAIN_SECONDS = 5
 _LINUX = sys.platform.startswith("linux")
 # The run's first process on Linux, single-threaded: as the runner's user it unshares a network namespace (its only
-# interface, loopback, is down), drops to the run account, installs a seccomp filter under which socket() for
-# AF_UNIX, AF_INET and AF_INET6 and io_uring (which can open sockets) fail with EPERM, and execs the run. Before the
-# exec it writes to the report fd what it applied; instead of the exec, "refused" when it applied neither and the
-# network is not allowed, or "error: ..." when it failed. argv: report fd, "uid:gid" or "", "1" to allow the
-# network, the run's argv.
+# interface, loopback, is down), drops to the run account, installs a seccomp filter under which socket() of any
+# domain and io_uring (which can open sockets) fail with EPERM, socketpair() staying open (asyncio's self-pipe), and
+# execs the run. The filter is what confines it; the namespace is only extra. Before the exec it writes to the report
+# fd what it applied; instead of the exec, "refused" when no filter went in and the network is not allowed, or
+# "error: ..." when it failed. argv: report fd, "uid:gid" or "", "1" to allow the network, the run's argv.
 _CONFINE_SOURCE = r"""
 import ctypes, errno, os, sys
 
@@ -57,9 +57,7 @@ def seccomp():
     arch, sock, uring = ARCHES[os.uname().machine]
     code = [
         (LD_W_ABS, 0, 0, 4), (JEQ_K, 1, 0, arch), (RET_K, 0, 0, DENY),  # another ABI: denied
-        (LD_W_ABS, 0, 0, 0), (JGE_K, 8, 0, 0x40000000), (JEQ_K, 7, 0, uring), (JEQ_K, 1, 0, sock),  # x32: denied
-        (RET_K, 0, 0, ALLOW),
-        (LD_W_ABS, 0, 0, 16), (JEQ_K, 3, 0, 1), (JEQ_K, 2, 0, 2), (JEQ_K, 1, 0, 10),  # socket's domain
+        (LD_W_ABS, 0, 0, 0), (JGE_K, 3, 0, 0x40000000), (JEQ_K, 2, 0, uring), (JEQ_K, 1, 0, sock),  # x32: denied
         (RET_K, 0, 0, ALLOW),
         (RET_K, 0, 0, DENY),
     ]
@@ -87,7 +85,7 @@ try:
 except Exception as error:
     os.write(report, f"error: {error!r}".encode())
     os._exit(126)
-if not applied and not allow_network:
+if "seccomp" not in applied and not allow_network:
     os.write(report, b"refused")
     os._exit(126)
 os.write(report, ("+".join(applied) or "none").encode())
@@ -141,31 +139,41 @@ def _hand_over(workdir: str, uid: int, gid: int) -> None:
     os.chmod(workdir, 0o700)
 
 
-def _run_account(workdir: str) -> str:
-    """``uid:gid`` of ``MARU_RUN_AS``, handed the work directory (the runner must be root for that), or ``""`` to run
-    as this user."""
+def _run_account(workdir: str) -> tuple[int, int] | None:
+    """``(uid, gid)`` of ``MARU_RUN_AS``, handed the work directory (the runner must be root for that), or ``None`` to
+    run as this user. Raises on Windows, which has no such account to drop to."""
     account = os.environ.get(RUN_AS_ENV)
     if not account:
-        return ""
+        return None
+    if os.name == "nt":
+        raise RuntimeError(f"{RUN_AS_ENV}={account} names a POSIX account, and a run on Windows cannot drop to it")
     import pwd  # noqa: PLC0415 - POSIX-only module, absent on Windows
 
     entry = pwd.getpwnam(account)
     _hand_over(workdir, entry.pw_uid, entry.pw_gid)
-    return f"{entry.pw_uid}:{entry.pw_gid}"
+    return entry.pw_uid, entry.pw_gid
 
 
-def _confined(command: list[str], workdir: str, report_fd: int | None) -> list[str]:
-    """``command`` started through ``_CONFINE_SOURCE``, which writes to ``report_fd``; with no fd (not Linux) the
-    command as it is, refused unless ``MARU_ALLOW_NETWORK=1``."""
+def _confined(command: list[str], workdir: str, report_fd: int | None) -> tuple[list[str], dict]:
+    """``command`` as the run starts and the Popen keywords for it. On Linux it starts through ``_CONFINE_SOURCE``,
+    which writes to ``report_fd`` and drops to ``MARU_RUN_AS`` itself; elsewhere (no fd) it is refused unless
+    ``MARU_ALLOW_NETWORK=1``, and runs as ``MARU_RUN_AS`` where that is set."""
     allow_network = os.environ.get(ALLOW_NETWORK_ENV) == "1"
-    if report_fd is None:
-        if not allow_network:
-            raise RuntimeError(
-                f"LocalRunner cuts a run's network only on Linux; set {ALLOW_NETWORK_ENV}=1 to run it with the network"
-            )
-        return command
-    flags = [str(report_fd), _run_account(workdir), "1" if allow_network else "0"]
-    return [sys.executable, "-I", "-S", "-c", _CONFINE_SOURCE, *flags, *command]
+    if report_fd is None and not allow_network:
+        raise RuntimeError(
+            f"LocalRunner cuts a run's network only on Linux; set {ALLOW_NETWORK_ENV}=1 to run it with the network"
+        )
+    account = _run_account(workdir)
+    if report_fd is not None:
+        flags = [
+            str(report_fd),
+            "" if account is None else f"{account[0]}:{account[1]}",
+            "1" if allow_network else "0",
+        ]
+        return [sys.executable, "-I", "-S", "-c", _CONFINE_SOURCE, *flags, *command], {}
+    if account is None:
+        return command, {}
+    return command, {"user": account[0], "group": account[1], "extra_groups": []}
 
 
 def _note_network_cut(report: str) -> None:
@@ -174,15 +182,20 @@ def _note_network_cut(report: str) -> None:
         raise RuntimeError(f"LocalRunner could not start the run confined: {report.removeprefix('error: ')}")
     if report == "refused":
         raise RuntimeError(
-            "LocalRunner could not cut the run's network: unshare(CLONE_NEWNET) needs CAP_SYS_ADMIN and no seccomp "
-            f"filter could be installed here. Set {ALLOW_NETWORK_ENV}=1 to run the code with the network."
+            "LocalRunner could not cut the run's network: no seccomp filter could be installed here, and a network "
+            f"namespace alone leaves other socket families open. Set {ALLOW_NETWORK_ENV}=1 to run the code with the "
+            "network."
         )
     if report and report not in _logged_cuts:
         _logged_cuts.add(report)
-        if report == "none":
-            logger.warning("LocalRunner: runs keep the network (%s=1; it could not be cut here)", ALLOW_NETWORK_ENV)
-        else:
+        if "seccomp" in report.split("+"):
             logger.info("LocalRunner: runs have no network (%s)", report)
+        else:
+            logger.warning(
+                "LocalRunner: runs keep the network (%s=1; no seccomp filter here, applied: %s)",
+                ALLOW_NETWORK_ENV,
+                report,
+            )
 
 
 def _isolation_kwargs(report_fd: int | None) -> dict:
@@ -213,10 +226,11 @@ class LocalRunner:
     own tests does. ``run`` refuses unless ``MARU_ALLOW_LOCAL_RUN=1`` is set, which those containers set; they also
     set ``MARU_RUN_AS`` so the code runs as an account that cannot read the container's secrets, in a work directory
     only that account can open, and every process left in the run's group is killed when it ends. On Linux the run
-    has no network (a network namespace, and a seccomp filter on sockets, whichever the host allows), so it cannot
-    reach a server on loopback; where neither applies, and on any other OS, ``run`` refuses unless
-    ``MARU_ALLOW_NETWORK=1``. Concurrent runs share that account, so one run's code could still signal another's or
-    open its directory by path; a process that starts its own session escapes the group kill."""
+    has no network: a seccomp filter fails every socket() (and a network namespace is added where the host allows
+    one), so it cannot reach a server on loopback; where no filter goes in, and on any other OS, ``run`` refuses
+    unless ``MARU_ALLOW_NETWORK=1``. With ``MARU_RUN_AS`` set a run never goes ahead as this user. Concurrent runs
+    share that account, so one run's code could still signal another's or open its directory by path; a process that
+    starts its own session escapes the group kill."""
 
     timeout: float = 30
 
@@ -246,14 +260,16 @@ class LocalRunner:
         report_read, report_write = os.pipe() if _LINUX else (None, None)
         try:
             try:
+                started, account_kwargs = _confined(command, workdir, report_write)
                 proc = subprocess.Popen(
-                    _confined(command, workdir, report_write),
+                    started,
                     cwd=workdir,
                     env=env,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     **_isolation_kwargs(report_write),
+                    **account_kwargs,
                 )
             finally:
                 if report_write is not None:
