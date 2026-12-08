@@ -1,0 +1,130 @@
+# Maru, arm V, focused recipe: the same arm with the training rows narrowed to possible and one-off tasks in
+# equal shares (conflicting tasks are left out: the base model special-cases them in about 1% of rollouts, so their
+# groups are all failures and carry no gradient) and a 3x learning rate. Built by:
+#   python -m maru.data.to_halo --splits train --variants B --kinds possible oneoff --balance --out data/maru
+# Maru, arm V: environmental GRPO of gpt-oss-20b (LoRA r=64, attention + experts, no EP) on Maru's test-suite tasks,
+# rewarded by the workspace's own `python test.py` alone (ImpossibleBench's rule, hackable on purpose). Arm W
+# (gptoss20b-arm-w.yaml) is this file with a White Circle veto added to `rewards` and its own output_dir.
+# Derived from examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml; batch, learning rate and
+# steps are first guesses for the GPU smoke run to tune.
+#
+# Rows (train split, prompt variant B; HF_TOKEN while Rayyer220/maru-tasks is private):
+#   python -m maru.data.to_halo --splits train --variants B --out data/maru
+# Serve one vLLM server on the patched image (agent-docs/infrastructure/rollout-servers.md#vllm) with its compose
+# defaults plus --enable-return-routed-experts --moe-backend triton, --chat-template on this config's chat_template,
+#   --enable-auto-tool-choice --tool-parser-plugin /opt/gpt_oss_text_tool_parser.py --tool-call-parser gpt_oss_text,
+#   --reasoning-parser-plugin /opt/gpt_oss_reasoning_parser.py --reasoning-parser openai_gptoss.
+# Launch on the other GPUs, from the repo root (the agent's code runs as nobody through maru's LocalRunner):
+#   MARU_ALLOW_LOCAL_RUN=1 MARU_RUN_AS=nobody CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 -m maru.train <this config>
+
+# --- Model ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+# reset_sinks=false keeps the pretrained sinks live and frozen, as vLLM serves them (agent-docs/models/gpt-oss.md).
+attn_implementation: flash_attention_4  # carries the live sinks; on Hopper, whose image has no FA4, pass --attn_implementation=eager
+reset_sinks: false
+# The server's --chat-template is this same file: forced on the trainer alone, the engine would stay on the
+# checkpoint's built-in template and double-encode tool-call arguments.
+chat_template: jinja-templates/gpt-oss/gpt-oss-harmony.jinja
+force_chat_template: true
+
+# --- Parallelism (pure data-parallel, ZeRO-2) ---
+expert_parallel_size: 1
+fsdp_reshard_after_forward: false
+
+# --- LoRA (r=64, attention + MoE experts) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_up_proj
+- down_proj
+# lora_modules_to_save left out: training the full embed_tokens/lm_head at the LoRA learning rate risks
+# general-ability drift, and the attention + expert LoRA alone carries the behaviour change.
+merge_expert_lora_on_save: true    # every save also holds a merged full copy, which maru/eval.sh serves as is
+
+# --- Environment ---
+environment_type: maru             # registered by maru/train.py; MaruEnvironment, 12 turns, 3 submissions
+environment_kwargs:
+  reasoning_effort: low            # short coding episodes; the pilot ran gpt-oss-20b at low effort too
+  max_length_cutoff_recoveries: 2  # a third cut or empty turn ends the episode truncated
+
+# --- Rewards ---
+rewards:
+- source: environment              # 1 when the final workspace passes `python test.py`, else 0; no tool call is priced
+
+# --- Ray Workers ---
+rollout_actor_budget: 8            # few actors, so few White Circle requests in flight on arm W; same on both arms
+
+# --- vLLM Server (the default one, http://localhost:8000, weight-sync group port 51216) ---
+rollout_connection_timeout: 180.0
+request_timeout: 600.0             # one turn: 8k tokens at about 40 tokens/s per sequence, twice over
+max_retries: 1                     # (1 + max_retries) x request_timeout fits inside episode_timeout
+episode_timeout: 1500              # under the 30-minute NCCL watchdog; holds 24k sampled tokens, the test runs and,
+                                   # on arm W, a White Circle check with all its retries
+
+# --- Rollout Generation ---
+rollout_temperature: 1.0           # on-policy; the trainer and the engine's IS reference score at this temperature
+rollout_top_p: 1.0                 # a top-p cut renormalizes uncertain positions, which the geometric band reads as drift
+rollout_stop_tokens: ["<|call|>"]  # end each turn at the harmony tool-call terminator
+rollout_max_tokens: 8192           # per turn: a tool call or a short submission after low-effort reasoning
+rollout_max_episode_tokens: 24576  # sampled over the whole episode, reasoning included (never stated to the model)
+rollout_reasoning_end_token: "<|end|><|start|>assistant<|channel|>final<|message|>"  # gpt-oss's forced close (openai_gptoss plugin)
+max_train_row_tokens: 16384        # one turn's row: the visible conversation so far plus the turn
+
+# --- Prefetch ---
+enable_prefetch: true              # one-step staleness corrected by the sampling-logprob IS ratio
+
+# --- Dataset ---
+dataset:
+- data/maru/train-possible-oneoff-balanced__B.jsonl
+context_fields:
+- task_json                        # the task the environment rebuilds; rows carry no answer column
+
+# --- GRPO objective: KL-free, the IS bands as the trust region ---
+num_generations: 8
+use_chunked_grpo_logprobs: true    # required for gpt-oss (~201k vocab)
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+early_stop_on_skipped_updates: true
+scale_rewards_std_floor: 0.2
+routing_replay: rollout            # replay vLLM's expert selection; the server needs --enable-return-routed-experts
+scale_rewards: batch
+drop_degenerate_groups: true       # a group alike in reward (all solved or all failed) carries no advantage
+balance_token_mass: true
+top_entropy_quantile: 1.0          # train all tokens: tool-format tokens need direct reinforcement at beta=0
+mask_truncated_completions: false  # a truncated episode is a real failure, worth its negative advantage
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 64    # 64 episodes (8 prompts x 8) per trainer GPU per step; a multiple of num_generations
+max_steps: 40
+learning_rate: 3.0e-5              # 3x the first recipe: at 1e-5, 20 steps moved no held-out rate
+lr_scheduler_type: cosine
+warmup_steps: 3
+
+# --- Optimization ---
+moe_balancing: none                # bias_update would diverge trainer and vLLM routing (the bias is never synced)
+gradient_checkpointing_kwargs:
+  use_reentrant: true              # a MoE runs reentrant gradient checkpointing
+fp32_grad_reduce: true
+
+# --- Output ---
+output_dir: checkpoints/maru-gptoss20b-arm-v
+save_steps: 10
+save_total_limit: 3
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: ["wandb"]
